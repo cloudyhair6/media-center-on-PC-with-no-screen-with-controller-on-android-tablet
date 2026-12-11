@@ -14,20 +14,42 @@ from styles.theme import get_active_colors
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, windowed: bool = False):
         super().__init__()
+        self._windowed = windowed
         self.setWindowTitle('Media Centre')
         self.setObjectName('MainWindow')
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
-        )
+        if self._windowed:
+            self.setWindowFlags(Qt.WindowType.Window)
+        else:
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            )
         self.setStyleSheet(f'QMainWindow#MainWindow {{ background-color: {get_active_colors().BG_PRIMARY}; }}')
         self._last_config_mtime = 0
         
         self._setup_ui()
         self._setup_remote_server()
         self._auto_launch_spotify()
-        self.showFullScreen()
+        if self._windowed:
+            self._apply_windowed_size()
+            self.show()
+        else:
+            self.showFullScreen()
+
+    def _apply_windowed_size(self):
+        target_w, target_h = 960, 640
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, max(640, avail.width() - 80))
+            target_h = min(target_h, max(480, avail.height() - 80))
+            self.resize(target_w, target_h)
+            x = avail.x() + max(0, (avail.width() - target_w) // 2)
+            y = avail.y() + max(0, (avail.height() - target_h) // 2)
+            self.move(x, y)
+        else:
+            self.resize(target_w, target_h)
     
     def _setup_ui(self):
         central = QWidget()
@@ -374,3 +396,11 @@ class MainWindow(QMainWindow):
             self.close()
             return
         super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        try:
+            if hasattr(self, '_remote_server') and self._remote_server:
+                self._remote_server.stop()
+        except Exception:
+            pass
+        super().closeEvent(event)

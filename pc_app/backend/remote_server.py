@@ -731,35 +731,45 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                     q = parsed.get("q", [""])[0].strip().lower()
                     artist = parsed.get("artist", [""])[0].strip().lower()
                     album = parsed.get("album", [""])[0].strip().lower()
+                    exact = parsed.get("exact", ["0"])[0].lower() in ("1", "true")
                     if q or artist or album:
                         filtered = []
                         for s in songs:
-                            s_title = (s.get("title") or "").lower()
-                            s_artist = (s.get("contributing_artists") or s.get("artist") or "").lower()
-                            s_album = (s.get("album") or "").lower()
+                            s_title = (s.get("title") or s.get("file_name") or "").lower()
+                            s_artist = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip().lower()
+                            s_album = (s.get("album") or "Unknown Album").strip().lower()
                             s_genre = (s.get("genre") or "").lower()
                             if q and (q not in s_title and q not in s_artist and q not in s_album and q not in s_genre):
                                 continue
-                            if artist and artist != s_artist and artist not in s_artist:
-                                continue
-                            if album and album != s_album and album not in s_album:
-                                continue
+                            if artist:
+                                if exact:
+                                    if artist != s_artist:
+                                        continue
+                                elif artist != s_artist and artist not in s_artist:
+                                    continue
+                            if album:
+                                if exact:
+                                    if album != s_album:
+                                        continue
+                                elif album != s_album and album not in s_album:
+                                    continue
                             filtered.append(s)
                         songs = filtered
 
                     total_songs = len(songs)
-                    limit_str = parsed.get("limit", ["100"])[0]
+                    limit_str = parsed.get("limit", ["50"])[0]
                     offset_str = parsed.get("offset", ["0"])[0]
                     try:
                         limit = max(1, min(int(limit_str), 300))
                     except Exception:
-                        limit = 100
+                        limit = 50
                     try:
                         offset = max(0, int(offset_str))
                     except Exception:
                         offset = 0
 
                     paged = songs[offset:offset + limit]
+                    dir_art_cache = {}
                     projected = []
                     for s in paged:
                         projected.append({
@@ -771,8 +781,36 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                             "duration_formatted": s.get("duration_formatted") or "",
                             "format": s.get("format") or "",
                             "bitrate_kbps": s.get("bitrate_kbps") or "",
+                            "has_art": mgr._song_has_art(s, dir_art_cache),
                         })
                     self._json_response(200, {"songs": projected, "total": total_songs, "limit": limit, "offset": offset})
+                elif action == "art":
+                    fp = parsed.get("path", [""])[0]
+                    artist = parsed.get("artist", [""])[0]
+                    album = parsed.get("album", [""])[0]
+                    size_str = parsed.get("size", ["200"])[0]
+                    try:
+                        target_size = max(48, min(int(size_str), 640))
+                    except Exception:
+                        target_size = 200
+                    art_res = mgr.get_artwork_bytes(
+                        file_path=fp,
+                        artist=artist,
+                        album=album,
+                        target_size=target_size,
+                    )
+                    if art_res:
+                        mime, img_bytes = art_res
+                        self.send_response(200)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Length", str(len(img_bytes)))
+                        self.send_header("Cache-Control", "max-age=3600")
+                        self.end_headers()
+                        self.wfile.write(img_bytes)
+                    else:
+                        self.send_error(404, "No artwork found")
+                elif action == "player_status":
+                    self._json_response(200, mgr.get_player_status())
                 elif action == "artists":
                     self._json_response(200, {"artists": mgr.get_artists()})
                 elif action == "albums":
@@ -804,9 +842,48 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                     p = parsed.get("path", [""])[0]
                     if p:
                         ok = mgr.play_file(p)
-                        self._json_response(200, {"ok": ok, "path": p})
+                        self._json_response(200, {"ok": ok, "path": p, "player_status": mgr.get_player_status()})
                     else:
                         self._json_response(400, {"error": "Missing path"})
+                elif action == "play_collection":
+                    artist = parsed.get("artist", [""])[0]
+                    album = parsed.get("album", [""])[0]
+                    ok = mgr.play_collection(artist=artist, album=album)
+                    self._json_response(200, {"ok": ok, "player_status": mgr.get_player_status()})
+                elif action == "next":
+                    ok = mgr.play_next_in_queue()
+                    self._json_response(200, {"ok": ok, "player_status": mgr.get_player_status()})
+                elif action == "queue":
+                    self._json_response(200, {"queue": mgr.get_queue(), "player_status": mgr.get_player_status()})
+                elif action == "queue/add":
+                    p = parsed.get("path", [""])[0]
+                    if p:
+                        ok = mgr.queue_add(p)
+                        self._json_response(200, {"ok": ok, "queue": mgr.get_queue()})
+                    else:
+                        self._json_response(400, {"error": "Missing path"})
+                elif action == "queue/remove":
+                    try:
+                        pos = int(parsed.get("position", ["-1"])[0])
+                    except Exception:
+                        pos = -1
+                    ok = mgr.queue_remove(pos)
+                    self._json_response(200, {"ok": ok, "queue": mgr.get_queue()})
+                elif action == "queue/move":
+                    try:
+                        from_pos = int(parsed.get("from", ["-1"])[0])
+                        to_pos = int(parsed.get("to", ["-1"])[0])
+                    except Exception:
+                        from_pos, to_pos = -1, -1
+                    ok = mgr.queue_move(from_pos, to_pos)
+                    self._json_response(200, {"ok": ok, "queue": mgr.get_queue()})
+                elif action == "queue/play":
+                    try:
+                        pos = int(parsed.get("position", ["-1"])[0])
+                    except Exception:
+                        pos = -1
+                    ok = mgr.play_queue_index(pos)
+                    self._json_response(200, {"ok": ok, "queue": mgr.get_queue(), "player_status": mgr.get_player_status()})
                 elif action == "pause":
                     mgr.pause()
                     self._json_response(200, {"ok": True})

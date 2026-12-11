@@ -739,6 +739,10 @@
                             android:layout_width="0dp" android:layout_height="38dp" android:layout_weight="1"
                             android:text="Albums" android:textColor="#8892b0" android:background="#111827"
                             android:textSize="13sp" />
+                        <Button android:id="@+id/btn_local_sub_queue"
+                            android:layout_width="0dp" android:layout_height="38dp" android:layout_weight="1"
+                            android:text="Queue" android:textColor="#8892b0" android:background="#111827"
+                            android:textSize="13sp" />
                         <Button android:id="@+id/btn_local_sub_unindexed"
                             android:layout_width="0dp" android:layout_height="38dp" android:layout_weight="1"
                             android:text="Unindexed" android:textColor="#8892b0" android:background="#111827"
@@ -799,6 +803,14 @@
                             android:layout_height="36dp"
                             android:text="Play"
                             android:textColor="#ffffff"
+                            android:textSize="12sp"
+                            android:background="@drawable/btn_dark"
+                            android:layout_marginLeft="6dp" />
+                        <Button android:id="@+id/btn_local_np_next"
+                            android:layout_width="56dp"
+                            android:layout_height="36dp"
+                            android:text="Next"
+                            android:textColor="#00d4ff"
                             android:textSize="12sp"
                             android:background="@drawable/btn_dark"
                             android:layout_marginLeft="6dp" />

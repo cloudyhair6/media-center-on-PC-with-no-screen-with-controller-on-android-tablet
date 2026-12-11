@@ -51,7 +51,9 @@ from ui.main_window import MainWindow
 
 def main():
     os.environ['QT_ENABLE_HIGHDPI_SCALING'] = '1'
-    app = QApplication(sys.argv)
+    windowed = '--windowed' in sys.argv or os.environ.get('MEDIA_CENTRE_WINDOWED') == '1'
+    qt_argv = [arg for arg in sys.argv if arg != '--windowed']
+    app = QApplication(qt_argv)
     app.setApplicationName('Media Centre')
     
     palette = QPalette()
@@ -65,8 +67,9 @@ def main():
     app.setPalette(palette)
     app.setStyleSheet(get_global_stylesheet())
     
-    window = MainWindow()
-    window.show()
+    window = MainWindow(windowed=windowed)
+    if not windowed:
+        window.show()
     sys.exit(app.exec())
 
 if __name__ == '__main__':

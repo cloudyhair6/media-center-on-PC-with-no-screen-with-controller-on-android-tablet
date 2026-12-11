@@ -1,7 +1,7 @@
 {
     "PC App only (comes with development soon will without)": {
         "Files": [
-            "setup.bat",
+            "start-window.bat",
             "start.bat",
             "installer_and_updater.py",
             "pc_app/",
