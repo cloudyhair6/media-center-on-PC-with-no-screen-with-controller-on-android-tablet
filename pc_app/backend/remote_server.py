@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 import logging
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -61,6 +62,8 @@ class RemoteCommandDispatcher(QObject):
 class _RemoteHandler(BaseHTTPRequestHandler):
     """HTTP request handler for the remote control server."""
 
+    disable_nagle_algorithm = True
+
     def log_message(self, format, *args):
         pass
 
@@ -108,7 +111,6 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                     try:
                         from backend.system_control import SystemControl
                         # Small delay to let the volume change take effect
-                        import time
                         time.sleep(0.05)
                         response["volume"] = SystemControl.get_volume()
                     except Exception:
@@ -116,6 +118,15 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                 self._json_response(200, response)
             else:
                 self._json_response(400, {"ok": False, "error": "Unknown command"})
+            return
+
+        # API: Fast latency ping probe (sub-millisecond server work)
+        if path == "/api/ping":
+            req_t0 = time.perf_counter()
+            self._json_response(200, {
+                "ok": True,
+                "server_proc_ms": int(round((time.perf_counter() - req_t0) * 1000.0)),
+            })
             return
 
         # API: status
@@ -149,15 +160,42 @@ class _RemoteHandler(BaseHTTPRequestHandler):
 
         # API: Spotify now playing
         if path == "/api/spotify/now_playing":
+            req_t0 = time.perf_counter()
             try:
                 from urllib.parse import urlparse, parse_qs
                 qs = parse_qs(urlparse(self.path).query)
                 force_fetch = qs.get("force", ["false"])[0].lower() in ("true", "1")
                 from backend.spotify_control import SpotifyControl
                 info = SpotifyControl.get_now_playing(force_fetch=force_fetch)
-                self._json_response(200, info)
+                payload = dict(info) if isinstance(info, dict) else {}
+                payload["server_proc_ms"] = int(round((time.perf_counter() - req_t0) * 1000.0))
+                self._json_response(200, payload)
             except Exception as e:
-                self._json_response(200, {"playing": False, "artist": "", "title": str(e), "album": "", "uri": "", "position_ms": 0, "length_ms": 0, "position_s": 0, "length_s": 0})
+                self._json_response(200, {
+                    "playing": False,
+                    "artist": "",
+                    "title": str(e),
+                    "album": "",
+                    "uri": "",
+                    "position_ms": 0,
+                    "length_ms": 0,
+                    "position_s": 0,
+                    "length_s": 0,
+                    "server_proc_ms": int(round((time.perf_counter() - req_t0) * 1000.0)),
+                })
+            return
+
+        # API: Spotify lightweight progress
+        if path == "/api/spotify/progress":
+            req_t0 = time.perf_counter()
+            try:
+                from backend.spotify_control import SpotifyControl
+                prog = SpotifyControl.get_playback_progress()
+                payload = dict(prog) if isinstance(prog, dict) else {}
+                payload["server_proc_ms"] = int(round((time.perf_counter() - req_t0) * 1000.0))
+                self._json_response(200, payload)
+            except Exception as e:
+                self._json_response(500, {"error": str(e)})
             return
 
         # API: Spotify lyrics
@@ -265,24 +303,78 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                 if query:
                     from backend.spotify_control import SpotifyControl
                     res = SpotifyControl.search(query, search_type, limit)
-                    # Convert to unified items list for Android 2.3 client
+                    # Convert to unified items list matching Library metadata format
                     items = []
+                    key_to_type = {
+                        "tracks": "track",
+                        "albums": "album",
+                        "artists": "artist",
+                        "playlists": "playlist",
+                    }
                     for k in ["tracks", "albums", "artists", "playlists"]:
                         if k in res and res[k]:
+                            item_type = key_to_type.get(k, search_type)
                             for item in res[k]:
-                                artists = item.get("artists", [])
-                                artist_name = artists[0] if artists else ""
-                                img = item.get("image", "").replace("spotify:image:", "https://i.scdn.co/image/").replace("https://", "http://")
+                                if not isinstance(item, dict):
+                                    continue
+                                raw_artists = item.get("artists", [])
+                                if isinstance(raw_artists, list):
+                                    artist_parts = []
+                                    for a in raw_artists:
+                                        if isinstance(a, dict):
+                                            an = (a.get("name") or "").strip()
+                                        else:
+                                            an = str(a or "").strip()
+                                        if an:
+                                            artist_parts.append(an)
+                                    artist_name = ", ".join(artist_parts)
+                                else:
+                                    artist_name = str(raw_artists or "").strip()
+                                if not artist_name:
+                                    artist_name = (item.get("artist") or "").strip()
+
+                                raw_owner = item.get("owner", "")
+                                if isinstance(raw_owner, dict):
+                                    owner_name = (raw_owner.get("display_name") or raw_owner.get("name") or raw_owner.get("id") or "").strip()
+                                else:
+                                    owner_name = str(raw_owner or "").strip()
+
+                                raw_album = item.get("album", "")
+                                if isinstance(raw_album, dict):
+                                    album_name = (raw_album.get("name") or "").strip()
+                                else:
+                                    album_name = str(raw_album or "").strip()
+
+                                raw_img = (item.get("image_url") or item.get("image") or "").strip()
+                                img = SpotifyControl._normalize_image_url(raw_img, low_res=True)
                                 items.append({
                                     "name": item.get("name", ""),
                                     "artist": artist_name,
+                                    "owner": owner_name,
+                                    "album": album_name,
                                     "image": img,
-                                    "type": search_type,
+                                    "type": item_type,
                                     "uri": item.get("uri", "")
                                 })
                     self._json_response(200, {"items": items})
                 else:
                     self._json_response(400, {"error": "Missing query"})
+            except Exception as e:
+                self._json_response(500, {"error": str(e)})
+            return
+
+        # API: Unified Spotify collection tracks (album, artist, playlist)
+        if path == "/api/spotify/collection/get":
+            try:
+                from urllib.parse import urlparse, parse_qs
+                from backend.spotify_control import SpotifyControl
+                parsed = parse_qs(urlparse(self.path).query)
+                uri = parsed.get("uri", [""])[0]
+                fallback_name = parsed.get("name", [""])[0]
+                limit = int(parsed.get("limit", ["50"])[0])
+                offset = int(parsed.get("offset", ["0"])[0])
+                res = SpotifyControl.get_collection_details(uri, fallback_name=fallback_name, limit=limit, offset=offset)
+                self._json_response(200, res)
             except Exception as e:
                 self._json_response(500, {"error": str(e)})
             return
@@ -417,14 +509,24 @@ class _RemoteHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/spotify/seek"):
+            req_t0 = time.perf_counter()
             try:
                 from urllib.parse import urlparse, parse_qs
                 from backend.spotify_control import SpotifyControl
                 qs = parse_qs(urlparse(self.path).query)
                 ms = qs.get("ms", ["0"])[0]
                 relative = qs.get("type", ["relative"])[0] == "relative"
-                SpotifyControl.seek(ms, relative=relative)
-                self._json_response(200, {"ok": True})
+                try:
+                    uplink_ms = max(0, int(qs.get("uplink_ms", ["0"])[0]))
+                except Exception:
+                    uplink_ms = 0
+                try:
+                    res = SpotifyControl.seek(ms, relative=relative, client_uplink_ms=uplink_ms)
+                except TypeError:
+                    res = SpotifyControl.seek(ms, relative=relative)
+                payload = dict(res) if isinstance(res, dict) else {"ok": bool(res)}
+                payload["server_proc_ms"] = int(round((time.perf_counter() - req_t0) * 1000.0))
+                self._json_response(200, payload)
             except Exception as e:
                 self._json_response(500, {"error": str(e)})
             return
@@ -975,7 +1077,7 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                                     if parts:
                                         img_url = "http://mosaic.scdn.co/300/" + "".join(parts)
                                 if img_url:
-                                    if "i.scdn.co" in img_url:
+                                    if "i.scdn.co" in img_url or "spotifycdn.com" in img_url:
                                         img_url = img_url.replace("https://", "http://")
                                         # 1e02 is 300x300 (Search size), b273 is 640x640 (High Quality), 4851 is 64x64 (Low Quality)
                                         low_res = img_url.replace("b273", "4851").replace("1e02", "4851")
@@ -1103,6 +1205,10 @@ class _RemoteHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
 
     def _text_response(self, code: int, text: str) -> None:
         body = text.encode("utf-8")

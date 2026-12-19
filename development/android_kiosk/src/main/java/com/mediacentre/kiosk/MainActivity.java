@@ -15,6 +15,7 @@ import android.graphics.Typeface;
 import android.os.AsyncTask;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.View;
@@ -190,19 +191,168 @@ public class MainActivity extends Activity {
     private int currentPositionS = 0;
     private int currentLengthS = 0;
     private int currentPositionMs = 0;
-    private long lastSyncTimeMs = 0;
+    private int currentLengthMs = 0;
+    private long lastSyncElapsedMs = 0;
     private boolean isNpPlaying = false;
     private boolean isTrackingNpProgress = false;
-    private long lastSeekRequestTimeMs = 0;
-    private static final long SEEK_IGNORE_POLL_MS = 2500;
+    private long lastSeekRequestElapsedMs = 0;
+    private int seekGeneration = 0;
+    private static final long SEEK_IGNORE_POLL_MS = 1800;
+
+    // End-to-end latency calibration (Tablet + Wi-Fi/Ethernet + PC)
+    private long smoothedWireRttMs = -1L;
+    private long minWireRttMs = -1L;
+    private long smoothedTabletPreMs = 0L;
+    private long smoothedTabletPostMs = 0L;
+    private long smoothedPcCliMs = 60L;
+    private long lastMeasuredWireRttMs = 0L;
+    private long lastMeasuredTcpRttMs = 0L;
+    private long lastMeasuredDownlinkMs = 0L;
+    private long lastMeasuredTabletPreMs = 0L;
+    private long lastMeasuredTabletPostMs = 0L;
+    private long lastMeasuredServerProcMs = 0L;
+    private int pcAudioDelayMs = 0;
+
+    private int getLivePositionMs() {
+        long posMs = currentPositionMs;
+        if (isNpPlaying && lastSyncElapsedMs > 0) {
+            long elapsed = SystemClock.elapsedRealtime() - lastSyncElapsedMs;
+            if (elapsed > 0) {
+                posMs += elapsed;
+            }
+            posMs -= pcAudioDelayMs;
+        }
+        int maxMs = currentLengthMs > 0 ? currentLengthMs : (currentLengthS > 0 ? currentLengthS * 1000 : 0);
+        if (posMs < 0) posMs = 0;
+        if (maxMs > 0 && posMs > maxMs) posMs = maxMs;
+        return (int) posMs;
+    }
+
+    private long getEstimateSeekUplinkMs() {
+        long wire = smoothedWireRttMs >= 0L ? smoothedWireRttMs : 12L;
+        long pre = Math.min(180L, Math.max(0L, smoothedTabletPreMs));
+        // HTTP/1.0 performs TCP connect (1.0*wire) + GET send (0.5*wire) across Wi-Fi & Ethernet
+        long netUp = Math.round(wire * 1.5);
+        return Math.min(500L, pre + netUp);
+    }
+
+    private long updateLatencyMetricsAndAnchor(JSONObject json, ApiClient.RequestMetrics metrics) {
+        if (metrics == null) {
+            return SystemClock.elapsedRealtime();
+        }
+        long tabletPreMs = metrics.getTabletPreNetMs();
+        long tabletPostMs = metrics.getTabletPostNetMs();
+        long tcpRttMs = metrics.getTcpRttMs();
+        long serverProcMs = json != null ? Math.max(0L, json.optLong("server_proc_ms", 0L)) : 0L;
+        long httpNetRttMs = Math.max(0L, metrics.getHttpRoundTripMs() - serverProcMs);
+        long rawSampleRtt = (tcpRttMs >= 2L)
+                ? Math.min(800L, (tcpRttMs + httpNetRttMs) / 2L)
+                : Math.min(800L, httpNetRttMs);
+
+        if (smoothedWireRttMs < 0L) {
+            smoothedWireRttMs = rawSampleRtt;
+            minWireRttMs = rawSampleRtt;
+            smoothedTabletPreMs = Math.min(250L, tabletPreMs);
+            smoothedTabletPostMs = Math.min(250L, tabletPostMs);
+        } else {
+            if (rawSampleRtt < minWireRttMs) {
+                minWireRttMs = rawSampleRtt;
+            } else {
+                minWireRttMs = (minWireRttMs * 19L + rawSampleRtt) / 20L;
+            }
+            long cappedRtt = Math.min(rawSampleRtt, Math.max(120L, smoothedWireRttMs * 3L));
+            smoothedWireRttMs = (smoothedWireRttMs * 7L + cappedRtt * 3L) / 10L;
+            smoothedTabletPreMs = (smoothedTabletPreMs * 7L + Math.min(250L, tabletPreMs) * 3L) / 10L;
+            smoothedTabletPostMs = (smoothedTabletPostMs * 7L + Math.min(250L, tabletPostMs) * 3L) / 10L;
+        }
+
+        if (json != null) {
+            long cliMs = json.optLong("pc_cli_ms", 0L);
+            if (cliMs > 0L) {
+                smoothedPcCliMs = (smoothedPcCliMs * 6L + Math.min(500L, cliMs) * 4L) / 10L;
+            }
+        }
+
+        long baseRtt = (tcpRttMs >= 2L) ? tcpRttMs : smoothedWireRttMs;
+        long expectedUplinkMs = Math.max(0L, baseRtt / 2L);
+        long symDownMs = httpNetRttMs / 2L;
+        long asymDownMs = Math.max(0L, httpNetRttMs - expectedUplinkMs);
+        long oneWayDownlinkMs = Math.min(500L, (symDownMs + asymDownMs) / 2L);
+
+        lastMeasuredWireRttMs = rawSampleRtt;
+        lastMeasuredTcpRttMs = tcpRttMs;
+        lastMeasuredDownlinkMs = oneWayDownlinkMs;
+        lastMeasuredTabletPreMs = tabletPreMs;
+        lastMeasuredTabletPostMs = tabletPostMs;
+        lastMeasuredServerProcMs = serverProcMs;
+        updateLatencyUi();
+
+        long anchorBase = (metrics.bgNetDoneMs > 0L) ? metrics.bgNetDoneMs : metrics.uiRespEndMs;
+        return anchorBase - oneWayDownlinkMs;
+    }
+
+    private void updateLatencyUi() {
+        if (latencyInfoText != null) {
+            long rttDisp = smoothedWireRttMs >= 0L ? smoothedWireRttMs : lastMeasuredWireRttMs;
+            String info = "Net RTT (Wi-Fi+Eth): " + rttDisp + "ms (down " + lastMeasuredDownlinkMs + "ms)"
+                    + " | Tablet: +" + lastMeasuredTabletPreMs + "/-" + lastMeasuredTabletPostMs + "ms"
+                    + " | PC: " + lastMeasuredServerProcMs + "ms (CLI ~" + smoothedPcCliMs + "ms)";
+            latencyInfoText.setText(info);
+        }
+        if (audioOffsetText != null) {
+            audioOffsetText.setText("PC Speaker/Audio Delay: " + pcAudioDelayMs + " ms");
+        }
+    }
+
+    private void probeLatencyBurst(final int remaining) {
+        if (api == null || remaining <= 0) return;
+        api.getTimed("/api/ping", new ApiClient.TimedCallback() {
+            @Override
+            public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
+                try {
+                    JSONObject json = new JSONObject(response);
+                    updateLatencyMetricsAndAnchor(json, metrics);
+                } catch (Exception ignored) {
+                    updateLatencyMetricsAndAnchor(null, metrics);
+                }
+                if (remaining > 1) {
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() { probeLatencyBurst(remaining - 1); }
+                    }, 80);
+                }
+            }
+            @Override
+            public void onError(String error, ApiClient.RequestMetrics metrics) {}
+        });
+    }
+
+    private void scheduleNextSecondTick() {
+        handler.removeCallbacks(progressExtrapolator);
+        handler.post(progressExtrapolator);
+    }
     private ImageView npArtwork;
     private String currentLibraryFolderUri = null;
     private JSONArray cachedLibraryItems = null;
+    private String lastSearchResponseJson = null;
+    private static class CollectionNavEntry {
+        final String uri;
+        final String name;
+        final String type;
+        int offset;
+        CollectionNavEntry(String uri, String name, String type, int offset) {
+            this.uri = uri;
+            this.name = name;
+            this.type = type;
+            this.offset = offset;
+        }
+    }
+    private final java.util.List<CollectionNavEntry> searchNavStack = new java.util.ArrayList<CollectionNavEntry>();
     // UI Elements - Settings
     private ToggleButton toggleAlbumArt;
     private ToggleButton togglePixelPerfectArt;
     private Button btnTheme;
     private TextView cpuText, ramText, diskText, gpuText, lastUpdatedText;
+    private TextView latencyInfoText, audioOffsetText;
     private ProgressBar cpuBar, ramBar, diskBar, gpuBar;
     
     private SeekBar seekBarVolume;
@@ -485,18 +635,18 @@ public class MainActivity extends Activity {
     private void fetchSongInfoNow() {
         if (api == null) return;
         final int loadId = startLoading("Loading song info...", true);
-        api.get("/api/spotify/now_playing?force=true", new ApiClient.Callback() {
+        api.getTimed("/api/spotify/now_playing?force=true", new ApiClient.TimedCallback() {
             @Override
-            public void onSuccess(String response) {
+            public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
                 stopLoading(loadId);
                 onConnectionSuccess();
                 try {
                     JSONObject json = new JSONObject(response);
-                    updateNowPlayingFromJson(json);
+                    updateNowPlayingFromJson(json, metrics);
                 } catch (Exception e) {}
             }
             @Override
-            public void onError(String error) {
+            public void onError(String error, ApiClient.RequestMetrics metrics) {
                 stopLoading(loadId);
                 onConnectionFailure();
             }
@@ -544,9 +694,9 @@ public class MainActivity extends Activity {
                     handler.postDelayed(loadingFallback, 2000);
                 }
 
-                api.get("/api/spotify/now_playing", new ApiClient.Callback() {
+                api.getTimed("/api/spotify/now_playing", new ApiClient.TimedCallback() {
                     @Override
-                    public void onSuccess(String response) {
+                    public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
                         handler.removeCallbacks(loadingFallback);
                         if (currentPollFallback == loadingFallback) currentPollFallback = null;
@@ -560,12 +710,12 @@ public class MainActivity extends Activity {
                         onConnectionSuccess(); // This resets the status to connected
                         try {
                             JSONObject json = new JSONObject(response);
-                            updateNowPlayingFromJson(json);
+                            updateNowPlayingFromJson(json, metrics);
                         } catch (Exception e) {}
                         resumeSpotifyPollingIfIdle(2000);
                     }
                     @Override
-                    public void onError(String error) {
+                    public void onError(String error, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
                         handler.removeCallbacks(loadingFallback);
                         if (currentPollFallback == loadingFallback) currentPollFallback = null;
@@ -630,13 +780,28 @@ public class MainActivity extends Activity {
     }
 
     private void updateNowPlayingFromJson(JSONObject json) {
+        updateNowPlayingFromJson(json, (ApiClient.RequestMetrics) null);
+    }
+
+    private void updateNowPlayingFromJson(JSONObject json, long reqStartElapsedMs, long respEndElapsedMs) {
+        ApiClient.RequestMetrics m = new ApiClient.RequestMetrics();
+        m.uiReqStartMs = reqStartElapsedMs;
+        m.bgStartMs = reqStartElapsedMs;
+        m.sockStartMs = reqStartElapsedMs;
+        m.sockConnectedMs = reqStartElapsedMs;
+        m.bgNetDoneMs = respEndElapsedMs;
+        m.uiRespEndMs = respEndElapsedMs;
+        updateNowPlayingFromJson(json, m);
+    }
+
+    private void updateNowPlayingFromJson(JSONObject json, ApiClient.RequestMetrics metrics) {
         hideNpLoading();
         if (json == null) return;
         try {
             String title = json.optString("title", "Not Playing");
             String artist = json.optString("artist", "");
             String album = json.optString("album", "");
-            isNpPlaying = json.optBoolean("playing", false);
+            boolean newIsPlaying = json.optBoolean("playing", false);
             boolean isAd = json.optBoolean("is_ad", false) ||
                            "Advertisement".equalsIgnoreCase(title) ||
                            "Advertisement".equalsIgnoreCase(artist);
@@ -648,6 +813,9 @@ public class MainActivity extends Activity {
                 showSpotifyReinstallDialog();
                 return;
             }
+
+            boolean wasPlaying = isNpPlaying;
+            isNpPlaying = newIsPlaying;
 
             if (npTitle != null) npTitle.setText(title);
             if (npArtist != null) npArtist.setText(isAd ? "Advertisement" : artist);
@@ -663,30 +831,92 @@ public class MainActivity extends Activity {
                 }
             }
 
+            String uri = json.optString("uri", "");
+            String ctxUri = json.optString("context_uri", "");
+            String ctxDesc = json.optString("context", "");
+
+            boolean trackChanged = false;
+            if (!uri.isEmpty() && !uri.equals(currentNpUri)) {
+                trackChanged = true;
+            }
+            if (!title.equals(lastNpTitle) || !artist.equals(lastNpArtist) || (isAd != lastIsAd)) {
+                trackChanged = true;
+            }
+
             int incomingPosS = json.optInt("position_s", 0);
             int incomingLenS = json.optInt("length_s", 0);
             int incomingPosMs = json.optInt("position_ms", incomingPosS * 1000);
+            int incomingLenMs = json.optInt("length_ms", incomingLenS * 1000);
+            if (incomingLenMs <= 0 && incomingLenS > 0) incomingLenMs = incomingLenS * 1000;
+            if (incomingLenS <= 0 && incomingLenMs > 0) incomingLenS = incomingLenMs / 1000;
 
+            int prevLengthMs = currentLengthMs;
             currentLengthS = incomingLenS;
+            currentLengthMs = incomingLenMs;
             if (npTimeTotal != null) npTimeTotal.setText(formatTime(currentLengthS));
-            if (npProgress != null) npProgress.setMax(currentLengthS);
+            int maxProgressMs = currentLengthMs > 0 ? currentLengthMs : currentLengthS * 1000;
+            if (npProgress != null && npProgress.getMax() != maxProgressMs) {
+                npProgress.setMax(maxProgressMs);
+            }
 
-            long timeSinceSeek = System.currentTimeMillis() - lastSeekRequestTimeMs;
-            if (timeSinceSeek > SEEK_IGNORE_POLL_MS) {
-                currentPositionS = incomingPosS;
-                currentPositionMs = incomingPosMs;
-                lastSyncTimeMs = System.currentTimeMillis();
+            long reqStartElapsedMs = (metrics != null && metrics.uiReqStartMs > 0L) ? metrics.uiReqStartMs : SystemClock.elapsedRealtime();
+            long respEndElapsedMs = (metrics != null && metrics.uiRespEndMs > 0L) ? metrics.uiRespEndMs : SystemClock.elapsedRealtime();
+            long timeSinceSeek = respEndElapsedMs - lastSeekRequestElapsedMs;
+            boolean startedBeforeSeek = (lastSeekRequestElapsedMs > 0) && (reqStartElapsedMs < lastSeekRequestElapsedMs);
+            boolean withinSeekGuard = (lastSeekRequestElapsedMs > 0) && (timeSinceSeek < SEEK_IGNORE_POLL_MS);
+
+            if (trackChanged || (!startedBeforeSeek && !withinSeekGuard)) {
+                long syncElapsedMs = updateLatencyMetricsAndAnchor(json, metrics);
+
+                int targetSyncMs = incomingPosMs;
+                if (maxProgressMs > 0) {
+                    targetSyncMs = Math.max(0, Math.min(targetSyncMs, maxProgressMs));
+                } else {
+                    targetSyncMs = Math.max(0, targetSyncMs);
+                }
+
+                boolean continuousSameTrack = !trackChanged && wasPlaying && isNpPlaying
+                        && lastSyncElapsedMs > 0 && prevLengthMs == currentLengthMs;
+
+                if (continuousSameTrack) {
+                    long elapsedAtSync = Math.max(0L, syncElapsedMs - lastSyncElapsedMs);
+                    long expectedLong = (long) currentPositionMs + elapsedAtSync;
+                    if (maxProgressMs > 0 && expectedLong > maxProgressMs) expectedLong = maxProgressMs;
+                    int expectedAtSyncMs = (int) expectedLong;
+                    int driftMs = targetSyncMs - expectedAtSyncMs;
+
+                    if (Math.abs(driftMs) <= 120) {
+                        // Ignore minor SMTC/Wi-Fi jitter so second transitions remain rock-steady
+                    } else if (Math.abs(driftMs) < 650) {
+                        int blendedMs = expectedAtSyncMs + (int) Math.round(driftMs * 0.35);
+                        if (driftMs < 0 && blendedMs < currentPositionS * 1000) {
+                            blendedMs = currentPositionS * 1000;
+                        }
+                        if (maxProgressMs > 0) blendedMs = Math.min(blendedMs, maxProgressMs);
+                        currentPositionMs = Math.max(0, blendedMs);
+                        lastSyncElapsedMs = syncElapsedMs;
+                    } else {
+                        currentPositionMs = targetSyncMs;
+                        lastSyncElapsedMs = syncElapsedMs;
+                    }
+                } else {
+                    currentPositionMs = targetSyncMs;
+                    lastSyncElapsedMs = syncElapsedMs;
+                }
+
+                int liveMs = getLivePositionMs();
+                currentPositionS = liveMs / 1000;
                 if (npTimeCurrent != null && !isTrackingNpProgress) {
                     npTimeCurrent.setText(formatTime(currentPositionS));
                 }
                 if (npProgress != null && !isTrackingNpProgress) {
-                    npProgress.setProgress(currentPositionS);
+                    npProgress.setProgress(liveMs);
+                }
+                scheduleNextSecondTick();
+                if (musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE && !isTrackingNpProgress) {
+                    updateLyricsSync(liveMs);
                 }
             }
-
-            String uri = json.optString("uri", "");
-            String ctxUri = json.optString("context_uri", "");
-            String ctxDesc = json.optString("context", "");
 
             if (npContext != null) {
                 if (ctxDesc != null && !ctxDesc.isEmpty()) {
@@ -704,13 +934,6 @@ public class MainActivity extends Activity {
                 }
             }
 
-            boolean trackChanged = false;
-            if (!uri.isEmpty() && !uri.equals(currentNpUri)) {
-                trackChanged = true;
-            }
-            if (!title.equals(lastNpTitle) || !artist.equals(lastNpArtist) || (isAd != lastIsAd)) {
-                trackChanged = true;
-            }
             currentNpUri = uri;
             lastNpTitle = title;
             lastNpArtist = artist;
@@ -799,41 +1022,91 @@ public class MainActivity extends Activity {
     }
 
     private void seekTo(int positionMs, boolean isAbsolute) {
-        int targetMs;
-        if (isAbsolute) {
-            targetMs = Math.max(0, positionMs);
-            if (currentLengthS > 0) {
-                targetMs = Math.min(targetMs, currentLengthS * 1000);
-            }
-        } else {
-            targetMs = Math.max(0, currentPositionMs + positionMs);
-            if (currentLengthS > 0) {
-                targetMs = Math.min(targetMs, currentLengthS * 1000);
-            }
+        int maxMs = currentLengthMs > 0 ? currentLengthMs : (currentLengthS > 0 ? currentLengthS * 1000 : 0);
+        int baseLiveMs = isAbsolute ? 0 : getLivePositionMs();
+        int targetMs = isAbsolute ? Math.max(0, positionMs) : Math.max(0, baseLiveMs + positionMs);
+        if (maxMs > 0) {
+            targetMs = Math.min(targetMs, maxMs);
         }
+
+        final int mySeekGen = ++seekGeneration;
+        final int optimisticTargetMs = targetMs;
+        long nowElapsedMs = SystemClock.elapsedRealtime();
+        long uplinkEstMs = getEstimateSeekUplinkMs();
+        long pcExecEstMs = Math.min(250L, Math.max(20L, smoothedPcCliMs / 2L));
+        long optimisticInFlightDelayMs = isNpPlaying ? (uplinkEstMs + pcExecEstMs) : 0L;
 
         currentPositionMs = targetMs;
         currentPositionS = targetMs / 1000;
-        lastSyncTimeMs = System.currentTimeMillis();
-        lastSeekRequestTimeMs = System.currentTimeMillis();
+        lastSyncElapsedMs = nowElapsedMs + optimisticInFlightDelayMs;
+        lastSeekRequestElapsedMs = nowElapsedMs;
 
         if (npTimeCurrent != null) {
             npTimeCurrent.setText(formatTime(currentPositionS));
         }
         if (npProgress != null && !isTrackingNpProgress) {
-            npProgress.setProgress(currentPositionS);
+            if (maxMs > 0 && npProgress.getMax() != maxMs) {
+                npProgress.setMax(maxMs);
+            }
+            npProgress.setProgress(targetMs);
         }
+        scheduleNextSecondTick();
         updateLyricsSync(targetMs);
 
         String url = isAbsolute ?
-            ("/api/spotify/seek?ms=" + targetMs + "&type=absolute") :
-            ("/api/spotify/seek?ms=" + positionMs + "&type=relative");
+            ("/api/spotify/seek?ms=" + targetMs + "&type=absolute&uplink_ms=" + uplinkEstMs) :
+            ("/api/spotify/seek?ms=" + positionMs + "&type=relative&uplink_ms=" + uplinkEstMs);
 
         if (api != null) {
             beginTask(true);
-            api.get(url, new ApiClient.Callback() {
-                @Override public void onSuccess(String response) { endTask(2000); }
-                @Override public void onError(String error) { endTask(2000); }
+            api.getTimed(url, new ApiClient.TimedCallback() {
+                @Override
+                public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
+                    if (mySeekGen == seekGeneration) {
+                        try {
+                            JSONObject json = new JSONObject(response);
+                            if (json.has("position_ms")) {
+                                int confirmedMs = Math.max(0, json.optInt("position_ms", optimisticTargetMs));
+                                int respLenMs = json.optInt("length_ms", currentLengthMs);
+                                int respLenS = json.optInt("length_s", currentLengthS);
+                                if (respLenMs > 0) {
+                                    currentLengthMs = respLenMs;
+                                    currentLengthS = respLenS > 0 ? respLenS : (respLenMs / 1000);
+                                    if (npTimeTotal != null) npTimeTotal.setText(formatTime(currentLengthS));
+                                }
+                                if (json.has("playing")) {
+                                    isNpPlaying = json.optBoolean("playing", isNpPlaying);
+                                }
+                                long syncAt = updateLatencyMetricsAndAnchor(json, metrics);
+
+                                int clampMax = currentLengthMs > 0 ? currentLengthMs : (currentLengthS > 0 ? currentLengthS * 1000 : 0);
+                                if (clampMax > 0) confirmedMs = Math.min(confirmedMs, clampMax);
+
+                                currentPositionMs = confirmedMs;
+                                lastSyncElapsedMs = syncAt;
+                                if (!json.optBoolean("seek_confirmed", false)) {
+                                    lastSeekRequestElapsedMs = metrics.uiRespEndMs;
+                                }
+
+                                int liveMs = getLivePositionMs();
+                                currentPositionS = liveMs / 1000;
+                                if (npTimeCurrent != null && !isTrackingNpProgress) {
+                                    npTimeCurrent.setText(formatTime(currentPositionS));
+                                }
+                                if (npProgress != null && !isTrackingNpProgress) {
+                                    if (clampMax > 0 && npProgress.getMax() != clampMax) {
+                                        npProgress.setMax(clampMax);
+                                    }
+                                    npProgress.setProgress(liveMs);
+                                }
+                                scheduleNextSecondTick();
+                                updateLyricsSync(liveMs);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    endTask(2000);
+                }
+                @Override public void onError(String error, ApiClient.RequestMetrics metrics) { endTask(2000); }
             });
         }
     }
@@ -874,15 +1147,15 @@ public class MainActivity extends Activity {
 
         // First connect to PC and update current song info, then fetchLyrics will step through 1/8..8/8
         final int checkLoadId = startLoading("Loading song info...");
-        api.get("/api/spotify/now_playing?force=true", new ApiClient.Callback() {
+        api.getTimed("/api/spotify/now_playing?force=true", new ApiClient.TimedCallback() {
             @Override
-            public void onSuccess(final String response) {
+            public void onSuccess(final String response, final ApiClient.RequestMetrics metrics) {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             JSONObject json = new JSONObject(response);
-                            updateNowPlayingFromJson(json);
+                            updateNowPlayingFromJson(json, metrics);
 
                             String title = json.optString("title", "");
                             String artist = json.optString("artist", "");
@@ -895,7 +1168,7 @@ public class MainActivity extends Activity {
                                     (!title.equals(currentlyFetchingLyricsTrack) || !artist.equals(currentlyFetchingLyricsArtist))) {
                                     fetchLyrics(title, artist);
                                 } else if (!currentLyrics.isEmpty()) {
-                                    updateLyricsSync(currentPositionMs);
+                                    updateLyricsSync(getLivePositionMs());
                                 }
                             }
                         } catch (Exception e) {
@@ -910,7 +1183,7 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onError(final String error) {
+            public void onError(final String error, final ApiClient.RequestMetrics metrics) {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -943,27 +1216,35 @@ public class MainActivity extends Activity {
     private Runnable progressExtrapolator = new Runnable() {
         @Override
         public void run() {
-            if (isNpPlaying && currentLengthS > 0 && !isTrackingNpProgress) {
-                long elapsed = System.currentTimeMillis() - lastSyncTimeMs;
-                int estS = (currentPositionMs + (int) elapsed) / 1000;
-                if (estS > currentLengthS) estS = currentLengthS;
+            int maxMs = currentLengthMs > 0 ? currentLengthMs : (currentLengthS > 0 ? currentLengthS * 1000 : 0);
+            int liveMs = getLivePositionMs();
+            if (maxMs > 0 && !isTrackingNpProgress) {
+                int estS = liveMs / 1000;
+                if (currentLengthS > 0 && estS > currentLengthS) estS = currentLengthS;
                 currentPositionS = estS;
                 if (npTimeCurrent != null) npTimeCurrent.setText(formatTime(currentPositionS));
-                if (npProgress != null) npProgress.setProgress(currentPositionS);
+                if (npProgress != null) {
+                    if (npProgress.getMax() != maxMs) npProgress.setMax(maxMs);
+                    npProgress.setProgress(liveMs);
+                }
             }
-            handler.postDelayed(this, 1000);
+            if (isNpPlaying && lastSyncElapsedMs > 0) {
+                long msIntoSecond = liveMs % 1000L;
+                long delayMs = (1000L - msIntoSecond) + 15L;
+                handler.postDelayed(this, delayMs);
+            } else {
+                handler.postDelayed(this, 500L);
+            }
         }
     };
 
     private Runnable lyricsSyncRunnable = new Runnable() {
         @Override
         public void run() {
-            if (isNpPlaying && musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE) {
-                long elapsed = System.currentTimeMillis() - lastSyncTimeMs;
-                int estimatedMs = currentPositionMs + (int) elapsed;
-                updateLyricsSync(estimatedMs);
+            if (isNpPlaying && musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE && !isTrackingNpProgress) {
+                updateLyricsSync(getLivePositionMs());
             }
-            handler.postDelayed(this, 100);
+            handler.postDelayed(this, 50);
         }
     };
 
@@ -1760,9 +2041,9 @@ public class MainActivity extends Activity {
                     public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                         if (fromUser) {
                             if (npTimeCurrent != null) {
-                                npTimeCurrent.setText(formatTime(progress));
+                                npTimeCurrent.setText(formatTime(progress / 1000));
                             }
-                            updateLyricsSync(progress * 1000);
+                            updateLyricsSync(progress);
                         }
                     }
                     @Override
@@ -1772,8 +2053,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onStopTrackingTouch(SeekBar seekBar) {
                         isTrackingNpProgress = false;
-                        int seekMs = seekBar.getProgress() * 1000;
-                        seekTo(seekMs, true);
+                        seekTo(seekBar.getProgress(), true);
                     }
                 });
             }
@@ -1788,6 +2068,10 @@ public class MainActivity extends Activity {
         try { gpuText = (TextView) findViewById(R.id.gpu_text); } catch (Exception e) {}
         try { lastUpdatedText = (TextView) findViewById(R.id.last_updated_text); } catch (Exception e) {}
         try { cpuBar = (ProgressBar) findViewById(R.id.cpu_bar); } catch (Exception e) {}
+        try { latencyInfoText = (TextView) findViewById(R.id.latency_info_text); } catch (Exception e) {}
+        try { audioOffsetText = (TextView) findViewById(R.id.audio_offset_text); } catch (Exception e) {}
+        pcAudioDelayMs = prefs.getInt("pc_audio_delay_ms", 0);
+        updateLatencyUi();
         try { ramBar = (ProgressBar) findViewById(R.id.ram_bar); } catch (Exception e) {}
         try { diskBar = (ProgressBar) findViewById(R.id.disk_bar); } catch (Exception e) {}
         try { gpuBar = (ProgressBar) findViewById(R.id.gpu_bar); } catch (Exception e) {}
@@ -1828,6 +2112,14 @@ public class MainActivity extends Activity {
                 
                 currentNpUri = "";
                 lastArtUri = "";
+                currentPositionMs = 0;
+                currentPositionS = 0;
+                currentLengthMs = 0;
+                currentLengthS = 0;
+                lastSyncElapsedMs = 0;
+                lastSeekRequestElapsedMs = 0;
+                isNpPlaying = false;
+                handler.removeCallbacks(progressExtrapolator);
                 
                 if (npTimeCurrent != null) npTimeCurrent.setText("--:--");
                 if (npTimeTotal != null) npTimeTotal.setText("--:--");
@@ -2285,6 +2577,7 @@ public class MainActivity extends Activity {
                 screenConnection.setVisibility(View.GONE);
                 screenMain.setVisibility(View.VISIBLE);
                 switchTab(0);
+                probeLatencyBurst(2);
             }
             @Override
             public void onError(String error) {
@@ -2376,9 +2669,9 @@ public class MainActivity extends Activity {
             showNpLoading("Loading Now Playing...");
             if (api != null) {
                 beginTask(false);
-                api.get("/api/spotify/now_playing", new ApiClient.Callback() {
+                api.getTimed("/api/spotify/now_playing", new ApiClient.TimedCallback() {
                     @Override
-                    public void onSuccess(final String response) {
+                    public void onSuccess(final String response, final ApiClient.RequestMetrics metrics) {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
@@ -2386,14 +2679,14 @@ public class MainActivity extends Activity {
                                 onConnectionSuccess();
                                 try {
                                     JSONObject json = new JSONObject(response);
-                                    updateNowPlayingFromJson(json);
+                                    updateNowPlayingFromJson(json, metrics);
                                 } catch (Exception e) {}
                                 endTask(2000);
                             }
                         });
                     }
                     @Override
-                    public void onError(final String error) {
+                    public void onError(final String error, final ApiClient.RequestMetrics metrics) {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
@@ -2426,6 +2719,16 @@ public class MainActivity extends Activity {
         if (index != 1) {
             LinearLayout searchContainer = (LinearLayout) findViewById(R.id.search_results);
             if (searchContainer != null) clearContainerViews(searchContainer);
+        } else {
+            LinearLayout searchContainer = (LinearLayout) findViewById(R.id.search_results);
+            if (searchContainer != null && searchContainer.getChildCount() == 0 && lastSearchResponseJson != null) {
+                if (!searchNavStack.isEmpty()) {
+                    CollectionNavEntry top = searchNavStack.get(searchNavStack.size() - 1);
+                    openSearchCollection(top.uri, top.name, top.type, top.offset, false);
+                } else {
+                    renderSearchResults(lastSearchResponseJson);
+                }
+            }
         }
         
         if (index == 4) {
@@ -2576,10 +2879,12 @@ public class MainActivity extends Activity {
                 if (l.isEmpty()) l = "10";
                 String t = sp.getSelectedItem().toString();
                 if (!q.isEmpty()) {
+                    searchNavStack.clear();
                     final int loadId = startLoading("Searching...");
                     api.get("/api/spotify/search?q=" + java.net.URLEncoder.encode(q) + "&type=" + t + "&limit=" + l, new ApiClient.Callback() {
                         @Override public void onSuccess(String response) {
                             stopLoading(loadId);
+                            lastSearchResponseJson = response;
                             renderSearchResults(response);
                         }
                         @Override public void onError(String error) {
@@ -2591,190 +2896,286 @@ public class MainActivity extends Activity {
             }
         });
     }
+
+    private String formatMediaSubLabel(String rawType, String ownerOrArtist, String extraDetail) {
+        String safeType = (rawType == null || rawType.trim().isEmpty()) ? "playlist" : rawType.trim().toLowerCase();
+        String displayType = safeType.substring(0, 1).toUpperCase() + safeType.substring(1);
+        String detail = ownerOrArtist != null ? ownerOrArtist.trim() : "";
+        String extra = extraDetail != null ? extraDetail.trim() : "";
+        if ("playlist".equals(safeType)) {
+            return detail.isEmpty() ? displayType : (displayType + "  •  Owner: " + detail);
+        }
+        StringBuilder sb = new StringBuilder(displayType);
+        if (!detail.isEmpty()) {
+            sb.append("  •  ").append(detail);
+        }
+        if (!extra.isEmpty() && !extra.equalsIgnoreCase(detail)) {
+            sb.append("  •  ").append(extra);
+        }
+        return sb.toString();
+    }
+
+    private void attachArtworkThumbnail(LinearLayout row, final String artUri, final String directImgUrl, final boolean isFolderPlaceholder) {
+        if (!prefs.getBoolean("show_album_art", true)) return;
+
+        final RelativeLayout artContainer = new RelativeLayout(MainActivity.this);
+        artContainer.setLayoutParams(new LinearLayout.LayoutParams(100, 100));
+        artContainer.setPadding(0, 0, 15, 0);
+        row.addView(artContainer);
+
+        final ImageView img = new ImageView(MainActivity.this);
+        img.setLayoutParams(new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.FILL_PARENT, RelativeLayout.LayoutParams.FILL_PARENT));
+        artContainer.addView(img);
+
+        final ProgressBar pb = new ProgressBar(MainActivity.this);
+        RelativeLayout.LayoutParams pbParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
+        pbParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        pb.setLayoutParams(pbParams);
+        pb.setVisibility(View.GONE);
+        artContainer.addView(pb);
+
+        final LinearLayout errLayout = new LinearLayout(MainActivity.this);
+        errLayout.setOrientation(LinearLayout.VERTICAL);
+        errLayout.setGravity(android.view.Gravity.CENTER);
+        RelativeLayout.LayoutParams errParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
+        errParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        errLayout.setLayoutParams(errParams);
+        errLayout.setVisibility(View.GONE);
+
+        final TextView errText = new TextView(MainActivity.this);
+        errText.setTextColor(0xFFFFFFFF);
+        errText.setTextSize(10);
+        errText.setGravity(android.view.Gravity.CENTER);
+        errLayout.addView(errText);
+
+        final Button retryBtn = new Button(MainActivity.this);
+        retryBtn.setText("Retry");
+        retryBtn.setTextSize(10);
+        retryBtn.setPadding(2, 2, 2, 2);
+        styleDynamicButton(retryBtn);
+        errLayout.addView(retryBtn);
+
+        artContainer.addView(errLayout);
+
+        final Runnable fetchImage = new Runnable() {
+            private void showError(String msg) {
+                pb.setVisibility(View.GONE);
+                img.setImageResource(R.drawable.ic_error);
+                errText.setText(msg);
+                errLayout.setVisibility(View.VISIBLE);
+            }
+
+            private void loadUrl(final String rawUrl) {
+                final String imgUrl = rawUrl != null ? rawUrl.replace("https://", "http://").trim() : "";
+                if (imgUrl.isEmpty()) {
+                    showError("URL missing");
+                    return;
+                }
+                img.setTag(imgUrl);
+                Bitmap cached = bitmapCache.get(imgUrl);
+                if (cached != null) {
+                    pb.setVisibility(View.GONE);
+                    img.setImageBitmap(cached);
+                    return;
+                }
+                pb.setVisibility(View.VISIBLE);
+                new AsyncTask<Void, Void, Bitmap>() {
+                    @Override protected Bitmap doInBackground(Void... voids) {
+                        return downloadAndDecodeBitmap(imgUrl, 100, 100, false);
+                    }
+                    @Override protected void onPostExecute(Bitmap b) {
+                        pb.setVisibility(View.GONE);
+                        if (b != null) {
+                            bitmapCache.put(imgUrl, b);
+                            if (imgUrl.equals(img.getTag())) {
+                                img.setImageBitmap(b);
+                            }
+                        } else if (imgUrl.equals(img.getTag())) {
+                            showError("Download failed");
+                        }
+                    }
+                }.execute();
+            }
+
+            @Override
+            public void run() {
+                img.setTag(null);
+                img.setImageBitmap(null);
+                errLayout.setVisibility(View.GONE);
+
+                if (isFolderPlaceholder) {
+                    pb.setVisibility(View.GONE);
+                    img.setImageResource(R.drawable.ic_folder);
+                    return;
+                }
+                if (directImgUrl != null && !directImgUrl.trim().isEmpty()) {
+                    loadUrl(directImgUrl);
+                    return;
+                }
+                if (artUri == null || artUri.isEmpty() || api == null) {
+                    showError("URL missing");
+                    return;
+                }
+
+                pb.setVisibility(View.VISIBLE);
+                beginTask(false);
+                api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(artUri), new ApiClient.Callback() {
+                    @Override public void onSuccess(String response) {
+                        endTask(2000);
+                        try {
+                            JSONObject j = new JSONObject(response);
+                            loadUrl(j.optString("thumbnail_url", ""));
+                        } catch (Exception e) {
+                            showError("URL missing");
+                        }
+                    }
+                    @Override public void onError(String error) {
+                        endTask(2000);
+                        showError("URL missing");
+                    }
+                });
+            }
+        };
+
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { fetchImage.run(); }
+        });
+        fetchImage.run();
+    }
+
     private void renderSearchResults(String jsonStr) {
         LinearLayout container = (LinearLayout) findViewById(R.id.search_results);
+        if (container == null) return;
         clearContainerViews(container);
         try {
             JSONObject json = new JSONObject(jsonStr);
             JSONArray items = json.optJSONArray("items");
-            if (items != null) {
-                for (int i = 0; i < items.length(); i++) {
-                    final JSONObject item = items.getJSONObject(i);
-                    LinearLayout row = new LinearLayout(this);
-                    row.setOrientation(LinearLayout.HORIZONTAL);
-                    row.setPadding(10, 20, 10, 20);
-                    row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-                    
-                    // Artwork (Left)
-                    final RelativeLayout artContainer = new RelativeLayout(MainActivity.this);
-                    artContainer.setLayoutParams(new LinearLayout.LayoutParams(100, 100));
-                    artContainer.setPadding(0, 0, 15, 0);
-                    row.addView(artContainer);
-                    
-                    final ImageView iv = new ImageView(MainActivity.this);
-                    iv.setLayoutParams(new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.FILL_PARENT, RelativeLayout.LayoutParams.FILL_PARENT));
-                    artContainer.addView(iv);
-                    
-                    final ProgressBar pb = new ProgressBar(MainActivity.this);
-                    RelativeLayout.LayoutParams pbParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                    pbParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                    pb.setLayoutParams(pbParams);
-                    pb.setVisibility(View.GONE);
-                    artContainer.addView(pb);
-                    
-                    final LinearLayout errLayout = new LinearLayout(MainActivity.this);
-                    errLayout.setOrientation(LinearLayout.VERTICAL);
-                    errLayout.setGravity(android.view.Gravity.CENTER);
-                    RelativeLayout.LayoutParams errParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                    errParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                    errLayout.setLayoutParams(errParams);
-                    errLayout.setVisibility(View.GONE);
-                    
-                    final TextView errText = new TextView(MainActivity.this);
-                    errText.setTextColor(0xFFFFFFFF);
-                    errText.setTextSize(10);
-                    errText.setGravity(android.view.Gravity.CENTER);
-                    errLayout.addView(errText);
-                    
-                    final Button retryBtn = new Button(MainActivity.this);
-                    retryBtn.setText("Retry");
-                    retryBtn.setTextSize(10);
-                    retryBtn.setPadding(2, 2, 2, 2);
-                    styleDynamicButton(retryBtn);
-                    errLayout.addView(retryBtn);
-                    
-                    artContainer.addView(errLayout);
+            if (items == null || items.length() == 0) {
+                TextView emptyTv = new TextView(MainActivity.this);
+                emptyTv.setText("No results found");
+                emptyTv.setTextColor(0xFF8892b0);
+                emptyTv.setTextSize(16);
+                emptyTv.setPadding(16, 30, 16, 30);
+                container.addView(emptyTv);
+                return;
+            }
+            for (int i = 0; i < items.length(); i++) {
+                final JSONObject item = items.getJSONObject(i);
+                final String uri = item.optString("uri", "");
+                final String itemName = item.optString("name", "Unknown");
+                final String rawType = item.optString("type", "track");
+                final String type = rawType != null ? rawType.trim().toLowerCase() : "track";
+                final String itemImg = item.optString("image", "");
+                final String itemOwner = item.optString("owner", "");
+                final String itemArtist = item.optString("artist", "");
+                final String itemAlbum = item.optString("album", "");
+                final boolean canBrowseSongs = "album".equals(type) || "artist".equals(type) || "playlist".equals(type);
 
-                    final String uri = item.optString("uri", "");
-                    
-                    final Runnable fetchImage = new Runnable() {
-                        @Override
-                        public void run() {
-                            iv.setTag(null);
-                            iv.setImageBitmap(null);
-                            errLayout.setVisibility(View.GONE);
-                            
-                            if (uri.isEmpty()) {
-                                pb.setVisibility(View.GONE);
-                                iv.setImageResource(R.drawable.ic_error);
-                                errText.setText("URL missing");
-                                errLayout.setVisibility(View.VISIBLE);
-                                return;
-                            }
-                            
-                            pb.setVisibility(View.VISIBLE);
-                            beginTask(false);
-                            api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(uri), new ApiClient.Callback() {
-                                @Override public void onSuccess(String response) {
-                                    endTask(2000);
-                                    try {
-                                        JSONObject j = new JSONObject(response);
-                                        final String imgUrl = j.optString("thumbnail_url", "");
-                                        if (!imgUrl.isEmpty()) {
-                                            iv.setTag(imgUrl);
-                                            Bitmap cached = bitmapCache.get(imgUrl);
-                                            if (cached != null) {
-                                                pb.setVisibility(View.GONE);
-                                                iv.setImageBitmap(cached);
-                                                return;
-                                            }
-                                            new AsyncTask<Void, Void, Bitmap>() {
-                                                @Override protected Bitmap doInBackground(Void... voids) {
-                                                    return downloadAndDecodeBitmap(imgUrl, 100, 100, false);
-                                                }
-                                                @Override protected void onPostExecute(Bitmap b) {
-                                                    pb.setVisibility(View.GONE);
-                                                    if (b != null) {
-                                                        bitmapCache.put(imgUrl, b);
-                                                        if (imgUrl.equals(iv.getTag())) {
-                                                            iv.setImageBitmap(b);
-                                                        }
-                                                    } else {
-                                                        if (imgUrl.equals(iv.getTag())) {
-                                                            showError("Download failed");
-                                                        }
-                                                    }
-                                                }
-                                            }.execute();
-                                        } else showError("URL missing");
-                                    } catch (Exception e) { showError("URL missing"); }
-                                }
-                                @Override public void onError(String error) { endTask(2000); showError("URL missing"); }
-                                
-                                private void showError(String msg) {
-                                    pb.setVisibility(View.GONE);
-                                    iv.setImageResource(R.drawable.ic_error);
-                                    errText.setText(msg);
-                                    errLayout.setVisibility(View.VISIBLE);
-                                }
-                            });
-                        }
-                    };
-                    
-                    retryBtn.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { fetchImage.run(); }
-                    });
-                    
-                    fetchImage.run();
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setPadding(10, 15, 10, 15);
+                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-                    // Text (Middle)
-                    LinearLayout textCol = new LinearLayout(MainActivity.this);
-                    textCol.setOrientation(LinearLayout.VERTICAL);
-                    textCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-                    
-                    TextView tvName = new TextView(MainActivity.this);
-                    tvName.setText(item.optString("name") + " (" + item.optString("type") + ")");
-                    tvName.setTextSize(18);
+                attachArtworkThumbnail(row, uri, itemImg, false);
+
+                // Text (Middle - matching Library layout & typography)
+                LinearLayout textCol = new LinearLayout(MainActivity.this);
+                textCol.setOrientation(LinearLayout.VERTICAL);
+                textCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+                TextView tvName = new TextView(MainActivity.this);
+                tvName.setText(itemName);
+                boolean isActiveItem = (!uri.isEmpty()) && (
+                    ("track".equals(type) && uri.equals(currentNpUri)) ||
+                    (!"track".equals(type) && uri.equals(currentContextUri))
+                );
+                if (isActiveItem) {
+                    tvName.setTextColor(0xFF00FFaa);
                     tvName.setTypeface(null, android.graphics.Typeface.BOLD);
-                    tvName.setSingleLine(true);
-                    tvName.setEllipsize(TextUtils.TruncateAt.END);
-                    textCol.addView(tvName);
+                } else {
+                    tvName.setTextColor(0xFFFFFFFF);
+                    tvName.setTypeface(null, android.graphics.Typeface.NORMAL);
+                }
+                tvName.setTextSize(18);
+                tvName.setSingleLine(true);
+                tvName.setEllipsize(TextUtils.TruncateAt.END);
+                textCol.addView(tvName);
 
-                    TextView tvArtist = new TextView(MainActivity.this);
-                    tvArtist.setText(item.optString("artist", ""));
-                    tvArtist.setTextSize(14);
-                    tvArtist.setTextColor(0xFF8892b0);
-                    tvArtist.setSingleLine(true);
-                    tvArtist.setEllipsize(TextUtils.TruncateAt.END);
-                    textCol.addView(tvArtist);
-                    
-                    row.addView(textCol);
-                    
-                    // Buttons (Right)
-                    LinearLayout btns = new LinearLayout(MainActivity.this);
-                    btns.setOrientation(LinearLayout.HORIZONTAL);
-                    
-                    String type = item.optString("type", "");
-                    
+                TextView tvSub = new TextView(MainActivity.this);
+                String ownerOrArtist = "playlist".equals(type)
+                    ? (!itemOwner.isEmpty() ? itemOwner : itemArtist)
+                    : itemArtist;
+                tvSub.setText(formatMediaSubLabel(type, ownerOrArtist, "track".equals(type) ? itemAlbum : ""));
+                tvSub.setTextSize(14);
+                tvSub.setTextColor(0xFF8892b0);
+                tvSub.setSingleLine(true);
+                tvSub.setEllipsize(TextUtils.TruncateAt.END);
+                textCol.addView(tvSub);
+
+                if (canBrowseSongs && !uri.isEmpty()) {
+                    textCol.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            openSearchCollection(uri, itemName, type, 0, true);
+                        }
+                    });
+                }
+
+                row.addView(textCol);
+
+                // Buttons (Right - matching Library controls for browseable collections)
+                LinearLayout btns = new LinearLayout(MainActivity.this);
+                btns.setOrientation(LinearLayout.HORIZONTAL);
+
+                if (!uri.isEmpty()) {
+                    if (canBrowseSongs) {
+                        Button songsBtn = new Button(MainActivity.this);
+                        songsBtn.setText("Songs");
+                        styleDynamicButton(songsBtn);
+                        songsBtn.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                openSearchCollection(uri, itemName, type, 0, true);
+                            }
+                        });
+                        btns.addView(songsBtn);
+                    }
+
                     Button playBtn = new Button(MainActivity.this);
                     playBtn.setText("Play");
                     styleDynamicButton(playBtn);
                     playBtn.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(uri)); }
+                        @Override public void onClick(View v) {
+                            if ("track".equals(type)) {
+                                currentContextUri = "";
+                                if (npContext != null) npContext.setVisibility(View.GONE);
+                            }
+                            sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(uri));
+                        }
                     });
                     btns.addView(playBtn);
-                    
-                    Button queueBtn = new Button(MainActivity.this);
-                    queueBtn.setText("Queue");
-                    styleDynamicButton(queueBtn);
-                    queueBtn.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { sendCommand("/api/spotify/queue/add?uri=" + java.net.URLEncoder.encode(uri)); }
-                    });
-                    btns.addView(queueBtn);
 
-                    Button likeBtn = new Button(MainActivity.this);
-                    if (type.equals("album") || type.equals("playlist")) {
-                        likeBtn.setText("Add to Library");
-                    } else {
-                        likeBtn.setText("Like");
+                    if ("track".equals(type)) {
+                        Button queueBtn = new Button(MainActivity.this);
+                        queueBtn.setText("Queue");
+                        styleDynamicButton(queueBtn);
+                        queueBtn.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                sendCommand("/api/spotify/queue/add?uri=" + java.net.URLEncoder.encode(uri));
+                            }
+                        });
+                        btns.addView(queueBtn);
                     }
-                    styleDynamicButton(likeBtn);
-                    likeBtn.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(uri)); }
-                    });
-                    btns.addView(likeBtn);
 
-                    if (type.equals("track")) {
+                    Button libBtn = new Button(MainActivity.this);
+                    libBtn.setText(canBrowseSongs ? "Add to Library" : "Like");
+                    styleDynamicButton(libBtn);
+                    libBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(uri));
+                        }
+                    });
+                    btns.addView(libBtn);
+
+                    if ("track".equals(type)) {
                         Button playlistBtn = new Button(MainActivity.this);
                         playlistBtn.setText("Add to Playlist");
                         styleDynamicButton(playlistBtn);
@@ -2783,10 +3184,10 @@ public class MainActivity extends Activity {
                         });
                         btns.addView(playlistBtn);
                     }
-                    
-                    row.addView(btns);
-                    container.addView(row);
                 }
+
+                row.addView(btns);
+                container.addView(row);
             }
         } catch (Exception e) {}
     }
@@ -2898,6 +3299,55 @@ public class MainActivity extends Activity {
             .show();
     }
 
+    private void openSearchCollection(final String uri, final String fallbackName, final String itemType, final int offset, final boolean pushNav) {
+        if (api == null || uri == null || uri.isEmpty()) return;
+        final int limit = 50;
+        final int loadId = startLoading("Loading songs...");
+        String url = "/api/spotify/collection/get?uri=" + java.net.URLEncoder.encode(uri)
+            + "&name=" + java.net.URLEncoder.encode(fallbackName != null ? fallbackName : "")
+            + "&limit=" + limit + "&offset=" + offset;
+        api.get(url, new ApiClient.Callback() {
+            @Override
+            public void onSuccess(final String response) {
+                stopLoading(loadId);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (pushNav) {
+                            searchNavStack.add(new CollectionNavEntry(uri, fallbackName, itemType, offset));
+                        } else if (!searchNavStack.isEmpty()) {
+                            CollectionNavEntry top = searchNavStack.get(searchNavStack.size() - 1);
+                            if (uri.equals(top.uri)) {
+                                top.offset = offset;
+                            }
+                        }
+                        renderCollectionTracksView(R.id.search_results, uri, fallbackName, itemType, offset, limit, response, true);
+                    }
+                });
+            }
+            @Override
+            public void onError(String error) {
+                stopLoading(loadId);
+                showToast("Failed to load songs", false);
+            }
+        });
+    }
+
+    private void navigateBackInSearch() {
+        if (!searchNavStack.isEmpty()) {
+            searchNavStack.remove(searchNavStack.size() - 1);
+        }
+        if (!searchNavStack.isEmpty()) {
+            CollectionNavEntry prev = searchNavStack.get(searchNavStack.size() - 1);
+            openSearchCollection(prev.uri, prev.name, prev.type, prev.offset, false);
+        } else if (lastSearchResponseJson != null) {
+            renderSearchResults(lastSearchResponseJson);
+        } else {
+            LinearLayout container = (LinearLayout) findViewById(R.id.search_results);
+            if (container != null) clearContainerViews(container);
+        }
+    }
+
     private void openPlaylistTracks(final String playlistUri, final String fallbackName, final int offset) {
         final int limit = 50;
         final int loadId = startLoading("Loading playlist tracks...");
@@ -2910,7 +3360,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        renderPlaylistTracksView(playlistUri, fallbackName, offset, limit, response);
+                        renderCollectionTracksView(R.id.library_content, playlistUri, fallbackName, "playlist", offset, limit, response, false);
                     }
                 });
             }
@@ -2922,58 +3372,124 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void renderPlaylistTracksView(final String playlistUri, final String fallbackName, final int offset, final int limit, String jsonStr) {
-        LinearLayout container = (LinearLayout) findViewById(R.id.library_content);
+    private void renderCollectionTracksView(
+            final int targetContainerId,
+            final String collectionUri,
+            final String fallbackName,
+            final String fallbackType,
+            final int offset,
+            final int limit,
+            String jsonStr,
+            final boolean isSearchMode) {
+        LinearLayout container = (LinearLayout) findViewById(targetContainerId);
         if (container == null) return;
         clearContainerViews(container);
 
         try {
             JSONObject data = new JSONObject(jsonStr);
-            if (data.has("error") && !data.has("tracks")) {
+            if (data.has("error") && !data.has("tracks") && !data.has("albums")) {
                 showToast("Error: " + data.optString("error"), false);
-                renderLibraryFolder();
+                if (isSearchMode) {
+                    navigateBackInSearch();
+                } else {
+                    renderLibraryFolder();
+                }
                 return;
             }
-            final String plName = data.optString("name", fallbackName);
+
+            final String itemType = data.optString("type", fallbackType != null ? fallbackType : "playlist").toLowerCase();
+            final String itemName = data.optString("name", fallbackName != null ? fallbackName : "Songs");
+            final String subCreator = data.optString("artist", data.optString("owner", ""));
             final int totalTracks = data.optInt("track_count", 0);
             JSONArray tracks = data.optJSONArray("tracks");
             if (tracks == null) tracks = new JSONArray();
+            JSONArray albums = data.optJSONArray("albums");
 
-            // Header Row: Back Button + Title + Play Entire Playlist Button
+            // Header Row: Back Button + Title/Subtitle + Play Context Button
             LinearLayout headerRow = new LinearLayout(MainActivity.this);
             headerRow.setOrientation(LinearLayout.HORIZONTAL);
             headerRow.setPadding(10, 14, 10, 14);
             headerRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
             Button backBtn = new Button(MainActivity.this);
-            backBtn.setText("< Back to Library");
+            if (isSearchMode) {
+                if (searchNavStack.size() > 1) {
+                    CollectionNavEntry prev = searchNavStack.get(searchNavStack.size() - 2);
+                    String prevName = prev.name != null && prev.name.length() > 18 ? prev.name.substring(0, 18) + "..." : prev.name;
+                    backBtn.setText("< Back to " + (prevName != null && !prevName.isEmpty() ? prevName : "Previous"));
+                } else {
+                    backBtn.setText("< Back to Search");
+                }
+            } else {
+                backBtn.setText("< Back to Library");
+            }
             styleDynamicButton(backBtn);
             backBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    renderLibraryFolder();
+                    if (isSearchMode) {
+                        navigateBackInSearch();
+                    } else {
+                        renderLibraryFolder();
+                    }
                 }
             });
             headerRow.addView(backBtn);
 
+            LinearLayout titleCol = new LinearLayout(MainActivity.this);
+            titleCol.setOrientation(LinearLayout.VERTICAL);
+            titleCol.setPadding(12, 0, 12, 0);
+            titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
             TextView titleTv = new TextView(MainActivity.this);
-            titleTv.setText("  " + plName + " (" + totalTracks + " songs)");
+            if ("artist".equals(itemType)) {
+                titleTv.setText(itemName + " (Top Songs)");
+            } else {
+                titleTv.setText(itemName + " (" + totalTracks + " songs)");
+            }
             titleTv.setTextSize(18);
             titleTv.setTextColor(0xFF00d4ff);
             titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
-            titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            headerRow.addView(titleTv);
+            titleTv.setSingleLine(true);
+            titleTv.setEllipsize(TextUtils.TruncateAt.END);
+            titleCol.addView(titleTv);
+
+            if (!subCreator.isEmpty() || !"playlist".equals(itemType)) {
+                TextView subHeaderTv = new TextView(MainActivity.this);
+                subHeaderTv.setText(formatMediaSubLabel(itemType, subCreator, ""));
+                subHeaderTv.setTextSize(13);
+                subHeaderTv.setTextColor(0xFF8892b0);
+                subHeaderTv.setSingleLine(true);
+                subHeaderTv.setEllipsize(TextUtils.TruncateAt.END);
+                titleCol.addView(subHeaderTv);
+            }
+            headerRow.addView(titleCol);
 
             Button playAllBtn = new Button(MainActivity.this);
-            playAllBtn.setText("Play Playlist");
+            if ("album".equals(itemType)) playAllBtn.setText("Play Album");
+            else if ("artist".equals(itemType)) playAllBtn.setText("Play Artist");
+            else playAllBtn.setText("Play Playlist");
             styleDynamicButton(playAllBtn);
             playAllBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(playlistUri));
+                    sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(collectionUri));
                 }
             });
             headerRow.addView(playAllBtn);
+
+            if (isSearchMode) {
+                Button saveCollectionBtn = new Button(MainActivity.this);
+                saveCollectionBtn.setText("Add to Library");
+                styleDynamicButton(saveCollectionBtn);
+                saveCollectionBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(collectionUri));
+                    }
+                });
+                headerRow.addView(saveCollectionBtn);
+            }
             container.addView(headerRow);
 
             // Pagination Bar if totalTracks > limit or offset > 0
@@ -2990,7 +3506,12 @@ public class MainActivity extends Activity {
                 prevBtn.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        openPlaylistTracks(playlistUri, plName, Math.max(0, offset - limit));
+                        int prevOffset = Math.max(0, offset - limit);
+                        if (isSearchMode) {
+                            openSearchCollection(collectionUri, itemName, itemType, prevOffset, false);
+                        } else {
+                            openPlaylistTracks(collectionUri, itemName, prevOffset);
+                        }
                     }
                 });
                 pageRow.addView(prevBtn);
@@ -3012,14 +3533,29 @@ public class MainActivity extends Activity {
                 nextBtn.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        openPlaylistTracks(playlistUri, plName, offset + limit);
+                        int nextOffset = offset + limit;
+                        if (isSearchMode) {
+                            openSearchCollection(collectionUri, itemName, itemType, nextOffset, false);
+                        } else {
+                            openPlaylistTracks(collectionUri, itemName, nextOffset);
+                        }
                     }
                 });
                 pageRow.addView(nextBtn);
                 container.addView(pageRow);
             }
 
-            final boolean isLikedCollection = "spotify:collection:tracks".equals(playlistUri) || playlistUri.endsWith(":collection");
+            if ("artist".equals(itemType) && tracks.length() > 0) {
+                TextView secHdr = new TextView(MainActivity.this);
+                secHdr.setText("Popular Songs");
+                secHdr.setTextColor(0xFF00d4ff);
+                secHdr.setTextSize(16);
+                secHdr.setTypeface(null, android.graphics.Typeface.BOLD);
+                secHdr.setPadding(10, 10, 10, 6);
+                container.addView(secHdr);
+            }
+
+            final boolean isLikedCollection = "spotify:collection:tracks".equals(collectionUri) || collectionUri.endsWith(":collection");
 
             for (int i = 0; i < tracks.length(); i++) {
                 final JSONObject tr = tracks.getJSONObject(i);
@@ -3027,6 +3563,7 @@ public class MainActivity extends Activity {
                 final String trackName = tr.optString("name", "Unknown");
                 final String trackArtist = tr.optString("artist", "");
                 final String trackAlbum = tr.optString("album", "");
+                final String trackImg = tr.optString("image", "");
                 final int pos = tr.optInt("position", offset + i);
 
                 LinearLayout row = new LinearLayout(MainActivity.this);
@@ -3034,116 +3571,7 @@ public class MainActivity extends Activity {
                 row.setPadding(10, 15, 10, 15);
                 row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-                if (prefs.getBoolean("show_album_art", true)) {
-                    final RelativeLayout artContainer = new RelativeLayout(MainActivity.this);
-                    artContainer.setLayoutParams(new LinearLayout.LayoutParams(100, 100));
-                    artContainer.setPadding(0, 0, 15, 0);
-                    row.addView(artContainer);
-
-                    final ImageView img = new ImageView(MainActivity.this);
-                    img.setLayoutParams(new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.FILL_PARENT, RelativeLayout.LayoutParams.FILL_PARENT));
-                    artContainer.addView(img);
-
-                    final ProgressBar pb = new ProgressBar(MainActivity.this);
-                    RelativeLayout.LayoutParams pbParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                    pbParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                    pb.setLayoutParams(pbParams);
-                    pb.setVisibility(View.GONE);
-                    artContainer.addView(pb);
-
-                    final LinearLayout errLayout = new LinearLayout(MainActivity.this);
-                    errLayout.setOrientation(LinearLayout.VERTICAL);
-                    errLayout.setGravity(android.view.Gravity.CENTER);
-                    RelativeLayout.LayoutParams errParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                    errParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                    errLayout.setLayoutParams(errParams);
-                    errLayout.setVisibility(View.GONE);
-
-                    final TextView errText = new TextView(MainActivity.this);
-                    errText.setTextColor(0xFFFFFFFF);
-                    errText.setTextSize(10);
-                    errText.setGravity(android.view.Gravity.CENTER);
-                    errLayout.addView(errText);
-
-                    final Button retryBtn = new Button(MainActivity.this);
-                    retryBtn.setText("Retry");
-                    retryBtn.setTextSize(10);
-                    retryBtn.setPadding(2, 2, 2, 2);
-                    styleDynamicButton(retryBtn);
-                    errLayout.addView(retryBtn);
-
-                    artContainer.addView(errLayout);
-
-                    final Runnable fetchImage = new Runnable() {
-                        @Override
-                        public void run() {
-                            img.setTag(null);
-                            img.setImageBitmap(null);
-                            errLayout.setVisibility(View.GONE);
-
-                            if (trackUri.isEmpty()) {
-                                pb.setVisibility(View.GONE);
-                                img.setImageResource(R.drawable.ic_error);
-                                errText.setText("URL missing");
-                                errLayout.setVisibility(View.VISIBLE);
-                                return;
-                            }
-
-                            pb.setVisibility(View.VISIBLE);
-                            beginTask(false);
-                            api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(trackUri), new ApiClient.Callback() {
-                                @Override public void onSuccess(String response) {
-                                    endTask(2000);
-                                    try {
-                                        JSONObject j = new JSONObject(response);
-                                        final String imgUrl = j.optString("thumbnail_url", "");
-                                        if (!imgUrl.isEmpty()) {
-                                            img.setTag(imgUrl);
-                                            Bitmap cached = bitmapCache.get(imgUrl);
-                                            if (cached != null) {
-                                                pb.setVisibility(View.GONE);
-                                                img.setImageBitmap(cached);
-                                                return;
-                                            }
-                                            new AsyncTask<Void, Void, Bitmap>() {
-                                                @Override protected Bitmap doInBackground(Void... voids) {
-                                                    return downloadAndDecodeBitmap(imgUrl, 100, 100, false);
-                                                }
-                                                @Override protected void onPostExecute(Bitmap b) {
-                                                    pb.setVisibility(View.GONE);
-                                                    if (b != null) {
-                                                        bitmapCache.put(imgUrl, b);
-                                                        if (imgUrl.equals(img.getTag())) {
-                                                            img.setImageBitmap(b);
-                                                        }
-                                                    } else {
-                                                        if (imgUrl.equals(img.getTag())) {
-                                                            showError("Download failed");
-                                                        }
-                                                    }
-                                                }
-                                            }.execute();
-                                        } else showError("URL missing");
-                                    } catch (Exception e) { showError("URL missing"); }
-                                }
-                                @Override public void onError(String error) { endTask(2000); showError("URL missing"); }
-
-                                private void showError(String msg) {
-                                    pb.setVisibility(View.GONE);
-                                    img.setImageResource(R.drawable.ic_error);
-                                    errText.setText(msg);
-                                    errLayout.setVisibility(View.VISIBLE);
-                                }
-                            });
-                        }
-                    };
-
-                    retryBtn.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { fetchImage.run(); }
-                    });
-
-                    fetchImage.run();
-                }
+                attachArtworkThumbnail(row, trackUri, trackImg, false);
 
                 TextView num = new TextView(MainActivity.this);
                 num.setText((pos + 1) + ". ");
@@ -3186,7 +3614,7 @@ public class MainActivity extends Activity {
                 LinearLayout btns = new LinearLayout(MainActivity.this);
                 btns.setOrientation(LinearLayout.HORIZONTAL);
 
-                // Play Song button (plays song directly without claiming playlist context)
+                // Play Song button (plays song directly without claiming playlist/album context)
                 Button playSongBtn = new Button(MainActivity.this);
                 playSongBtn.setText("Play");
                 styleDynamicButton(playSongBtn);
@@ -3212,43 +3640,165 @@ public class MainActivity extends Activity {
                 });
                 btns.addView(queueSongBtn);
 
-                // Remove from Playlist / Unlike button
-                Button remSongBtn = new Button(MainActivity.this);
-                remSongBtn.setText(isLikedCollection ? "Unlike" : "Remove");
-                styleDynamicButton(remSongBtn);
-                remSongBtn.setOnClickListener(new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        String remUrl;
-                        if (isLikedCollection) {
-                            remUrl = "/api/spotify/library/remove?uri=" + java.net.URLEncoder.encode(trackUri);
-                        } else {
-                            remUrl = "/api/spotify/playlist/remove?playlist_uri=" + java.net.URLEncoder.encode(playlistUri)
-                                + "&positions=" + pos;
+                if (isSearchMode) {
+                    Button likeSongBtn = new Button(MainActivity.this);
+                    likeSongBtn.setText("Like");
+                    styleDynamicButton(likeSongBtn);
+                    likeSongBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(trackUri));
                         }
-                        final int remLoad = startLoading("Removing track...");
-                        api.get(remUrl, new ApiClient.Callback() {
-                            @Override
-                            public void onSuccess(String r) {
-                                stopLoading(remLoad);
-                                showToast("Removed " + trackName, true);
-                                openPlaylistTracks(playlistUri, plName, offset);
+                    });
+                    btns.addView(likeSongBtn);
+
+                    Button addPlBtn = new Button(MainActivity.this);
+                    addPlBtn.setText("Add to Playlist");
+                    styleDynamicButton(addPlBtn);
+                    addPlBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            showPlaylistSelector(trackUri);
+                        }
+                    });
+                    btns.addView(addPlBtn);
+                } else {
+                    Button remSongBtn = new Button(MainActivity.this);
+                    remSongBtn.setText(isLikedCollection ? "Unlike" : "Remove");
+                    styleDynamicButton(remSongBtn);
+                    remSongBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            String remUrl;
+                            if (isLikedCollection) {
+                                remUrl = "/api/spotify/library/remove?uri=" + java.net.URLEncoder.encode(trackUri);
+                            } else {
+                                remUrl = "/api/spotify/playlist/remove?playlist_uri=" + java.net.URLEncoder.encode(collectionUri)
+                                    + "&positions=" + pos;
                             }
-                            @Override
-                            public void onError(String e) {
-                                stopLoading(remLoad);
-                                showToast("Failed to remove track", false);
-                            }
-                        });
-                    }
-                });
-                btns.addView(remSongBtn);
+                            final int remLoad = startLoading("Removing track...");
+                            api.get(remUrl, new ApiClient.Callback() {
+                                @Override
+                                public void onSuccess(String r) {
+                                    stopLoading(remLoad);
+                                    showToast("Removed " + trackName, true);
+                                    openPlaylistTracks(collectionUri, itemName, offset);
+                                }
+                                @Override
+                                public void onError(String e) {
+                                    stopLoading(remLoad);
+                                    showToast("Failed to remove track", false);
+                                }
+                            });
+                        }
+                    });
+                    btns.addView(remSongBtn);
+                }
 
                 row.addView(btns);
                 container.addView(row);
             }
+
+            // For Artist views, also display their Albums / Singles / Compilations in Library row format
+            if ("artist".equals(itemType) && albums != null && albums.length() > 0) {
+                TextView albHdr = new TextView(MainActivity.this);
+                albHdr.setText("Albums & Releases");
+                albHdr.setTextColor(0xFF00d4ff);
+                albHdr.setTextSize(16);
+                albHdr.setTypeface(null, android.graphics.Typeface.BOLD);
+                albHdr.setPadding(10, 20, 10, 8);
+                container.addView(albHdr);
+
+                for (int j = 0; j < albums.length(); j++) {
+                    final JSONObject alb = albums.getJSONObject(j);
+                    final String aUri = alb.optString("uri", "");
+                    final String aName = alb.optString("name", "Unknown Album");
+                    final String aArtist = alb.optString("artist", itemName);
+                    final String aYear = alb.optString("year", "");
+                    final String aType = alb.optString("type", "album");
+                    final String aImg = alb.optString("image", "");
+
+                    LinearLayout aRow = new LinearLayout(MainActivity.this);
+                    aRow.setOrientation(LinearLayout.HORIZONTAL);
+                    aRow.setPadding(10, 15, 10, 15);
+                    aRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+                    attachArtworkThumbnail(aRow, aUri, aImg, false);
+
+                    LinearLayout aTextCol = new LinearLayout(MainActivity.this);
+                    aTextCol.setOrientation(LinearLayout.VERTICAL);
+                    aTextCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+                    TextView aTvName = new TextView(MainActivity.this);
+                    aTvName.setText(aName);
+                    if (!aUri.isEmpty() && aUri.equals(currentContextUri)) {
+                        aTvName.setTextColor(0xFF00FFaa);
+                        aTvName.setTypeface(null, android.graphics.Typeface.BOLD);
+                    } else {
+                        aTvName.setTextColor(0xFFFFFFFF);
+                        aTvName.setTypeface(null, android.graphics.Typeface.NORMAL);
+                    }
+                    aTvName.setTextSize(18);
+                    aTvName.setSingleLine(true);
+                    aTvName.setEllipsize(TextUtils.TruncateAt.END);
+                    aTextCol.addView(aTvName);
+
+                    TextView aTvSub = new TextView(MainActivity.this);
+                    aTvSub.setText(formatMediaSubLabel(aType, aArtist, aYear));
+                    aTvSub.setTextSize(14);
+                    aTvSub.setTextColor(0xFF8892b0);
+                    aTvSub.setSingleLine(true);
+                    aTvSub.setEllipsize(TextUtils.TruncateAt.END);
+                    aTextCol.addView(aTvSub);
+
+                    if (!aUri.isEmpty()) {
+                        aTextCol.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                openSearchCollection(aUri, aName, "album", 0, true);
+                            }
+                        });
+                    }
+                    aRow.addView(aTextCol);
+
+                    LinearLayout aBtns = new LinearLayout(MainActivity.this);
+                    aBtns.setOrientation(LinearLayout.HORIZONTAL);
+
+                    Button aSongsBtn = new Button(MainActivity.this);
+                    aSongsBtn.setText("Songs");
+                    styleDynamicButton(aSongsBtn);
+                    aSongsBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            openSearchCollection(aUri, aName, "album", 0, true);
+                        }
+                    });
+                    aBtns.addView(aSongsBtn);
+
+                    Button aPlayBtn = new Button(MainActivity.this);
+                    aPlayBtn.setText("Play");
+                    styleDynamicButton(aPlayBtn);
+                    aPlayBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(aUri));
+                        }
+                    });
+                    aBtns.addView(aPlayBtn);
+
+                    Button aLibBtn = new Button(MainActivity.this);
+                    aLibBtn.setText("Add to Library");
+                    styleDynamicButton(aLibBtn);
+                    aLibBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(aUri));
+                        }
+                    });
+                    aBtns.addView(aLibBtn);
+
+                    aRow.addView(aBtns);
+                    container.addView(aRow);
+                }
+            }
         } catch (Exception e) {
-            showToast("Failed to render playlist tracks", false);
+            showToast("Failed to render songs", false);
         }
     }
 
@@ -3957,6 +4507,57 @@ public class MainActivity extends Activity {
                     }
                 });
             }
+
+            pcAudioDelayMs = prefs.getInt("pc_audio_delay_ms", 0);
+            updateLatencyUi();
+
+            final View.OnClickListener offsetAdjustListener = new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    int id = v.getId();
+                    if (id == R.id.btn_offset_reset) {
+                        pcAudioDelayMs = 0;
+                    } else if (id == R.id.btn_offset_minus50) {
+                        pcAudioDelayMs -= 50;
+                    } else if (id == R.id.btn_offset_minus10) {
+                        pcAudioDelayMs -= 10;
+                    } else if (id == R.id.btn_offset_plus10) {
+                        pcAudioDelayMs += 10;
+                    } else if (id == R.id.btn_offset_plus50) {
+                        pcAudioDelayMs += 50;
+                    }
+                    if (pcAudioDelayMs < -500) pcAudioDelayMs = -500;
+                    if (pcAudioDelayMs > 1000) pcAudioDelayMs = 1000;
+                    prefs.edit().putInt("pc_audio_delay_ms", pcAudioDelayMs).apply();
+                    updateLatencyUi();
+                    scheduleNextSecondTick();
+                    if (musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE) {
+                        updateLyricsSync(getLivePositionMs());
+                    }
+                    if (api != null) {
+                        api.get("/api/config/set?key=pc_audio_delay_ms&value=" + pcAudioDelayMs, new ApiClient.Callback() {
+                            @Override public void onSuccess(String response) {}
+                            @Override public void onError(String error) {}
+                        });
+                    }
+                }
+            };
+            int[] offsetBtnIds = new int[]{
+                R.id.btn_offset_minus50, R.id.btn_offset_minus10, R.id.btn_offset_reset,
+                R.id.btn_offset_plus10, R.id.btn_offset_plus50
+            };
+            for (int btnId : offsetBtnIds) {
+                Button b = (Button) findViewById(btnId);
+                if (b != null) b.setOnClickListener(offsetAdjustListener);
+            }
+            Button btnTestLatency = (Button) findViewById(R.id.btn_test_latency);
+            if (btnTestLatency != null) {
+                btnTestLatency.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        probeLatencyBurst(3);
+                        showToast("Measured link & device latencies", true);
+                    }
+                });
+            }
         } catch (Exception e) {}
     }
 
@@ -4236,6 +4837,7 @@ public class MainActivity extends Activity {
         }
         final boolean isTrackChange = endpoint.contains("spotify_next") ||
             endpoint.contains("spotify_prev") ||
+            endpoint.contains("spotify_play_pause") ||
             endpoint.contains("/api/spotify/play");
         final int loadId = startLoading("Waiting for PC...", isPlaybackChange);
         api.get(endpoint, new ApiClient.Callback() {
@@ -4666,9 +5268,9 @@ public class MainActivity extends Activity {
                     String[] parts = timeStr.split(":");
                     if (parts.length >= 2) {
                         try {
-                            int min = Integer.parseInt(parts[0]);
-                            float sec = Float.parseFloat(parts[1]);
-                            int timeMs = (int) ((min * 60 + sec) * 1000);
+                            int min = Integer.parseInt(parts[0].trim());
+                            double sec = Double.parseDouble(parts[1].trim());
+                            int timeMs = (int) Math.round((min * 60.0 + sec) * 1000.0);
                             currentLyrics.add(new LyricLine(timeMs, text));
                         } catch (Exception e) { }
                     }
@@ -4707,8 +5309,18 @@ public class MainActivity extends Activity {
                         });
                         lyricsContent.addView(tv);
                     }
-                    // Force updateLyricsSync to apply colors immediately on the next tick
+                    // Force updateLyricsSync to apply colors immediately and after view layout pass
                     currentLyricLineIndex = -2;
+                    updateLyricsSync(getLivePositionMs());
+                    if (musicLyrics != null) {
+                        musicLyrics.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                currentLyricLineIndex = -2;
+                                updateLyricsSync(getLivePositionMs());
+                            }
+                        });
+                    }
                 }
             }
         });
