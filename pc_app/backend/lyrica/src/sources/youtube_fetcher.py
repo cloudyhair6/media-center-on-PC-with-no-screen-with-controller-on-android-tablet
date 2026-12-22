@@ -33,7 +33,7 @@ logger = get_logger("youtube_fetcher")
 # Regex to strip VTT timing/formatting tags for plain-text conversion
 _VTT_TAG_RE   = re.compile(r"<[^>]+>")
 _VTT_TS_RE    = re.compile(
-    r"(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}\.\d{3})"
+    r"((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
 )
 
 
@@ -42,8 +42,12 @@ _VTT_TS_RE    = re.compile(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _vtt_ts_to_ms(ts: str) -> int:
-    """Convert HH:MM:SS.mmm to milliseconds."""
-    h, m, s_ms = ts.split(":")
+    """Convert HH:MM:SS.mmm or MM:SS.mmm to milliseconds."""
+    parts = ts.replace(",", ".").split(":")
+    if len(parts) == 3:
+        h, m, s_ms = parts
+    else:
+        h, (m, s_ms) = "0", parts
     s, ms = s_ms.split(".")
     return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms)
 
@@ -57,7 +61,6 @@ def _parse_vtt(vtt_text: str) -> tuple[str, list]:
     timed = []
     lines = vtt_text.splitlines()
     i = 0
-    seen_texts = set()   # de-duplicate duplicate cue entries
 
     while i < len(lines):
         line = lines[i].strip()
@@ -72,8 +75,12 @@ def _parse_vtt(vtt_text: str) -> tuple[str, list]:
                 i += 1
             raw_text = " ".join(text_lines)
             clean = _VTT_TAG_RE.sub("", raw_text).strip()
-            if clean and clean not in seen_texts:
-                seen_texts.add(clean)
+            is_rolling_dup = (
+                bool(timed)
+                and timed[-1]["text"] == clean
+                and start_ms < (timed[-1]["end_time"] or timed[-1]["start_time"]) + 1000
+            )
+            if clean and not is_rolling_dup:
                 timed.append({
                     "text":       clean,
                     "start_time": start_ms,

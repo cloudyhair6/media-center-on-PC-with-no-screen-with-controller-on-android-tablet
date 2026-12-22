@@ -1,7 +1,7 @@
 import httpx
 from datetime import datetime, timezone
 from src.logger import get_logger
-from .base_fetcher import BaseFetcher, get_http_client, build_result, parse_lrc
+from .base_fetcher import BaseFetcher, get_http_client, build_result, parse_lrc, strip_lrc_timestamps
 
 logger = get_logger("simpmusic_fetcher")
 
@@ -51,15 +51,20 @@ class SimpMusicFetcher(BaseFetcher):
 
             plain   = d.get("plainLyrics") or d.get("lyrics")
             synced  = d.get("syncedLyrics") or d.get("lrc")
+            dur_val = d.get("duration") or d.get("durationSeconds")
+            try:
+                dur_ms = int(round(float(dur_val) * 1000)) if dur_val else None
+            except (TypeError, ValueError):
+                dur_ms = None
 
-            # Prefer synced when timestamps requested, fall back to plain
-            lyrics  = synced if (timestamps and synced) else plain
+            timed = parse_lrc(synced, total_duration_ms=dur_ms) if (timestamps and synced) else None
+            if not plain and synced:
+                plain = strip_lrc_timestamps(synced)
+
+            # Prefer synced when timestamps requested and valid, fall back to plain
+            lyrics  = synced if (timestamps and synced and timed) else plain
             if not lyrics:
                 return None
-
-            timed = None
-            if timestamps and synced:
-                timed = parse_lrc(synced)
 
             return build_result(
                 source="simpmusic",

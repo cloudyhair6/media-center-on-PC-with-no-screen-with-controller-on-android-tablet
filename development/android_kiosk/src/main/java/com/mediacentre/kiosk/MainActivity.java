@@ -170,8 +170,11 @@ public class MainActivity extends Activity {
     private LinearLayout lyricsContent;
     private String currentLyricsTrack = "";
     private String currentLyricsArtist = "";
+    private String currentLyricsUri = "";
     private String currentlyFetchingLyricsTrack = "";
     private String currentlyFetchingLyricsArtist = "";
+    private String currentlyFetchingLyricsUri = "";
+    private boolean currentLyricsFailed = false;
     private int lyricsSearchGeneration = 0;
     private int currentLyricsLoadId = -1;
     private java.util.List<LyricLine> currentLyrics = new java.util.ArrayList<>();
@@ -192,7 +195,9 @@ public class MainActivity extends Activity {
     private int currentLengthS = 0;
     private int currentPositionMs = 0;
     private int currentLengthMs = 0;
+    private int lastDisplayedSecondS = -1;
     private long lastSyncElapsedMs = 0;
+    private long lastPollDispatchElapsedMs = 0L;
     private boolean isNpPlaying = false;
     private boolean isTrackingNpProgress = false;
     private long lastSeekRequestElapsedMs = 0;
@@ -327,8 +332,23 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleNextSecondTick() {
+        scheduleNextSecondTick(true);
+    }
+
+    private void scheduleNextSecondTick(boolean immediate) {
         handler.removeCallbacks(progressExtrapolator);
-        handler.post(progressExtrapolator);
+        if (immediate) {
+            handler.post(progressExtrapolator);
+            return;
+        }
+        int liveMs = getLivePositionMs();
+        if (isNpPlaying && lastSyncElapsedMs > 0) {
+            long msIntoSecond = liveMs % 1000L;
+            long delayMs = (1000L - msIntoSecond) + 15L;
+            handler.postDelayed(progressExtrapolator, delayMs);
+        } else {
+            handler.postDelayed(progressExtrapolator, 500L);
+        }
     }
     private ImageView npArtwork;
     private String currentLibraryFolderUri = null;
@@ -528,7 +548,7 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (!isBusyWithOtherTasks() && !isSpotifyPolling) {
+                if (!isSpotifyPolling) {
                     handler.removeCallbacks(pollSpotify);
                     handler.postDelayed(pollSpotify, delayMs);
                 }
@@ -659,14 +679,31 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (isBusyWithOtherTasks()) {
+                handler.postDelayed(this, 800);
                 return;
             }
             if (isSpotifyPolling) {
-                handler.postDelayed(this, 1000);
-                return;
+                if (lastPollDispatchElapsedMs > 0L && (SystemClock.elapsedRealtime() - lastPollDispatchElapsedMs) > 12000L) {
+                    // Recover automatically if an HTTP callback was lost or timed out silently
+                    isSpotifyPolling = false;
+                    spotifyPollGeneration++;
+                    if (currentPollFallback != null) {
+                        handler.removeCallbacks(currentPollFallback);
+                        currentPollFallback = null;
+                    }
+                    if (currentPollLoadingId != -1) {
+                        int oldId = currentPollLoadingId;
+                        currentPollLoadingId = -1;
+                        stopLoading(oldId);
+                    }
+                } else {
+                    handler.postDelayed(this, 1000);
+                    return;
+                }
             }
             if (screenMain.getVisibility() == View.VISIBLE && tabMusic.getVisibility() == View.VISIBLE && api != null) {
                 isSpotifyPolling = true;
+                lastPollDispatchElapsedMs = SystemClock.elapsedRealtime();
                 final int myPollGen = ++spotifyPollGeneration;
                 
                 // Show connecting status quietly
@@ -698,6 +735,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
+                        isSpotifyPolling = false;
                         handler.removeCallbacks(loadingFallback);
                         if (currentPollFallback == loadingFallback) currentPollFallback = null;
                         if (currentPollLoadingId != -1) {
@@ -705,18 +743,18 @@ public class MainActivity extends Activity {
                             currentPollLoadingId = -1;
                             stopLoading(oldId);
                         }
-                        
-                        isSpotifyPolling = false;
                         onConnectionSuccess(); // This resets the status to connected
                         try {
                             JSONObject json = new JSONObject(response);
                             updateNowPlayingFromJson(json, metrics);
                         } catch (Exception e) {}
-                        resumeSpotifyPollingIfIdle(2000);
+                        handler.removeCallbacks(pollSpotify);
+                        handler.postDelayed(pollSpotify, 2000);
                     }
                     @Override
                     public void onError(String error, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
+                        isSpotifyPolling = false;
                         handler.removeCallbacks(loadingFallback);
                         if (currentPollFallback == loadingFallback) currentPollFallback = null;
                         if (currentPollLoadingId != -1) {
@@ -724,11 +762,10 @@ public class MainActivity extends Activity {
                             currentPollLoadingId = -1;
                             stopLoading(oldId);
                         }
-                        
-                        isSpotifyPolling = false;
                         hideNpLoading();
                         onConnectionFailure(); // Sets status to offline
-                        resumeSpotifyPollingIfIdle(2000);
+                        handler.removeCallbacks(pollSpotify);
+                        handler.postDelayed(pollSpotify, 2000);
                     }
                 });
                 
@@ -836,16 +873,29 @@ public class MainActivity extends Activity {
             String ctxDesc = json.optString("context", "");
 
             boolean trackChanged = false;
-            if (!uri.isEmpty() && !uri.equals(currentNpUri)) {
+            if (isAd != lastIsAd) {
+                trackChanged = true;
+            } else if (!uri.isEmpty() && !currentNpUri.isEmpty()) {
+                if (!uri.equals(currentNpUri)) {
+                    trackChanged = true;
+                }
+            } else if (!isSameLyricsSong(title, artist, uri, lastNpTitle, lastNpArtist, currentNpUri)) {
                 trackChanged = true;
             }
-            if (!title.equals(lastNpTitle) || !artist.equals(lastNpArtist) || (isAd != lastIsAd)) {
-                trackChanged = true;
-            }
+            boolean uriPopulatedLate = !trackChanged && !uri.isEmpty() && currentNpUri.isEmpty();
 
             int incomingPosS = json.optInt("position_s", 0);
             int incomingLenS = json.optInt("length_s", 0);
-            int incomingPosMs = json.optInt("position_ms", incomingPosS * 1000);
+            int incomingPosMs;
+            if (json.has("position_ms")) {
+                incomingPosMs = json.optInt("position_ms", incomingPosS * 1000);
+            } else if (json.has("ms_into_second")) {
+                incomingPosMs = incomingPosS * 1000 + Math.max(0, Math.min(999, json.optInt("ms_into_second", 0)));
+            } else if (json.has("ms_to_next_second")) {
+                incomingPosMs = incomingPosS * 1000 + Math.max(0, Math.min(999, 1000 - json.optInt("ms_to_next_second", 1000)));
+            } else {
+                incomingPosMs = incomingPosS * 1000;
+            }
             int incomingLenMs = json.optInt("length_ms", incomingLenS * 1000);
             if (incomingLenMs <= 0 && incomingLenS > 0) incomingLenMs = incomingLenS * 1000;
             if (incomingLenS <= 0 && incomingLenMs > 0) incomingLenS = incomingLenMs / 1000;
@@ -875,6 +925,11 @@ public class MainActivity extends Activity {
                     targetSyncMs = Math.max(0, targetSyncMs);
                 }
 
+                boolean forceImmediateTick = trackChanged || (wasPlaying != isNpPlaying);
+                if (trackChanged) {
+                    lastDisplayedSecondS = -1;
+                }
+
                 boolean continuousSameTrack = !trackChanged && wasPlaying && isNpPlaying
                         && lastSyncElapsedMs > 0 && prevLengthMs == currentLengthMs;
 
@@ -885,12 +940,20 @@ public class MainActivity extends Activity {
                     int expectedAtSyncMs = (int) expectedLong;
                     int driftMs = targetSyncMs - expectedAtSyncMs;
 
-                    if (Math.abs(driftMs) <= 120) {
+                    if (Math.abs(driftMs) <= 150) {
                         // Ignore minor SMTC/Wi-Fi jitter so second transitions remain rock-steady
-                    } else if (Math.abs(driftMs) < 650) {
-                        int blendedMs = expectedAtSyncMs + (int) Math.round(driftMs * 0.35);
-                        if (driftMs < 0 && blendedMs < currentPositionS * 1000) {
-                            blendedMs = currentPositionS * 1000;
+                    } else if (Math.abs(driftMs) < 1500) {
+                        // Smoothly steer phase with bounded per-poll slew so seconds never double-tick or pause
+                        int stepMs = (int) Math.round(driftMs * 0.25);
+                        if (stepMs > 120) stepMs = 120;
+                        if (stepMs < -120) stepMs = -120;
+                        int blendedMs = expectedAtSyncMs + stepMs;
+                        if (lastDisplayedSecondS >= 0) {
+                            long sinceSync = Math.max(0L, SystemClock.elapsedRealtime() - syncElapsedMs);
+                            long minAllowedRaw = (long) lastDisplayedSecondS * 1000L + (long) pcAudioDelayMs - sinceSync;
+                            if (blendedMs < minAllowedRaw) {
+                                blendedMs = (int) Math.max(0L, minAllowedRaw);
+                            }
                         }
                         if (maxProgressMs > 0) blendedMs = Math.min(blendedMs, maxProgressMs);
                         currentPositionMs = Math.max(0, blendedMs);
@@ -898,21 +961,29 @@ public class MainActivity extends Activity {
                     } else {
                         currentPositionMs = targetSyncMs;
                         lastSyncElapsedMs = syncElapsedMs;
+                        lastDisplayedSecondS = -1;
+                        forceImmediateTick = true;
                     }
                 } else {
                     currentPositionMs = targetSyncMs;
                     lastSyncElapsedMs = syncElapsedMs;
+                    forceImmediateTick = true;
                 }
 
                 int liveMs = getLivePositionMs();
-                currentPositionS = liveMs / 1000;
-                if (npTimeCurrent != null && !isTrackingNpProgress) {
-                    npTimeCurrent.setText(formatTime(currentPositionS));
+                int liveSecondS = liveMs / 1000;
+                if (currentLengthS > 0 && liveSecondS > currentLengthS) liveSecondS = currentLengthS;
+                if (forceImmediateTick || lastDisplayedSecondS < 0 || liveSecondS > lastDisplayedSecondS) {
+                    currentPositionS = liveSecondS;
+                    lastDisplayedSecondS = liveSecondS;
+                    if (npTimeCurrent != null && !isTrackingNpProgress) {
+                        npTimeCurrent.setText(formatTime(currentPositionS));
+                    }
                 }
                 if (npProgress != null && !isTrackingNpProgress) {
                     npProgress.setProgress(liveMs);
                 }
-                scheduleNextSecondTick();
+                scheduleNextSecondTick(forceImmediateTick);
                 if (musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE && !isTrackingNpProgress) {
                     updateLyricsSync(liveMs);
                 }
@@ -934,16 +1005,16 @@ public class MainActivity extends Activity {
                 }
             }
 
-            currentNpUri = uri;
+            currentNpUri = (!uri.isEmpty() || trackChanged) ? uri : currentNpUri;
             lastNpTitle = title;
             lastNpArtist = artist;
             lastIsAd = isAd;
 
-            if (trackChanged) {
+            if (trackChanged || uriPopulatedLate || (!currentNpUri.isEmpty() && !currentNpUri.equals(lastArtUri))) {
                 if (prefs.getBoolean("show_album_art", true)) {
                     loadAlbumArt(currentNpUri);
                 }
-                if (!currentNpUri.isEmpty() && !isAd) {
+                if (!currentNpUri.isEmpty() && !isAd && (trackChanged || uriPopulatedLate)) {
                     checkIfLiked(currentNpUri);
                 }
             }
@@ -954,6 +1025,8 @@ public class MainActivity extends Activity {
                         cancelLyricsSearch();
                         currentLyricsTrack = "__AD__";
                         currentLyricsArtist = "";
+                        currentLyricsUri = "";
+                        currentLyricsFailed = false;
                         currentLyrics.clear();
                         currentLyricLineIndex = -1;
                         if (lyricsContent != null) {
@@ -972,6 +1045,8 @@ public class MainActivity extends Activity {
                         cancelLyricsSearch();
                         currentLyricsTrack = "__NONE__";
                         currentLyricsArtist = "";
+                        currentLyricsUri = "";
+                        currentLyricsFailed = false;
                         currentLyrics.clear();
                         currentLyricLineIndex = -1;
                         if (lyricsContent != null) {
@@ -985,10 +1060,8 @@ public class MainActivity extends Activity {
                             lyricsContent.addView(tv);
                         }
                     }
-                } else if (trackChanged || !title.equals(currentLyricsTrack) || !artist.equals(currentLyricsArtist)) {
-                    if (!title.equals(currentlyFetchingLyricsTrack) || !artist.equals(currentlyFetchingLyricsArtist)) {
-                        fetchLyrics(title, artist);
-                    }
+                } else {
+                    fetchLyrics(title, artist, currentNpUri, false);
                 }
             }
 
@@ -1126,13 +1199,16 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // If previous search found no lyrics, allow manual tab open to retry
-        if (currentLyrics.isEmpty() && !"__AD__".equals(currentLyricsTrack)) {
+        // If previous search found no lyrics (and no search is active), allow manual tab open to retry
+        boolean searchAlreadyActive = !currentlyFetchingLyricsTrack.isEmpty();
+        if (currentLyrics.isEmpty() && currentLyricsFailed && !searchAlreadyActive && !"__AD__".equals(currentLyricsTrack)) {
             currentLyricsTrack = "";
             currentLyricsArtist = "";
+            currentLyricsUri = "";
+            currentLyricsFailed = false;
         }
 
-        if (currentLyrics.isEmpty() || (npTitle != null && !npTitle.getText().toString().equals(currentLyricsTrack))) {
+        if (!searchAlreadyActive && (currentLyrics.isEmpty() || (npTitle != null && !normalizeSongPart(npTitle.getText().toString()).equals(normalizeSongPart(currentLyricsTrack))))) {
             if (lyricsContent != null) {
                 clearContainerViews(lyricsContent);
                 TextView loadingTv = new TextView(MainActivity.this);
@@ -1159,22 +1235,24 @@ public class MainActivity extends Activity {
 
                             String title = json.optString("title", "");
                             String artist = json.optString("artist", "");
+                            String uri = json.optString("uri", "");
                             boolean isAd = json.optBoolean("is_ad", false) ||
                                            "Advertisement".equalsIgnoreCase(title) ||
                                            "Advertisement".equalsIgnoreCase(artist);
 
                             if (!isAd && !title.isEmpty() && !title.equals("Not Playing") && !title.equals("Spotify") && !title.equals("Refreshing...")) {
-                                if ((!title.equals(currentLyricsTrack) || !artist.equals(currentLyricsArtist) || currentLyrics.isEmpty()) &&
-                                    (!title.equals(currentlyFetchingLyricsTrack) || !artist.equals(currentlyFetchingLyricsArtist))) {
-                                    fetchLyrics(title, artist);
-                                } else if (!currentLyrics.isEmpty()) {
+                                if (!currentLyrics.isEmpty() && isSameLyricsSong(title, artist, uri, currentLyricsTrack, currentLyricsArtist, currentLyricsUri)) {
                                     updateLyricsSync(getLivePositionMs());
+                                } else {
+                                    fetchLyrics(title, artist, uri.isEmpty() ? currentNpUri : uri, false);
                                 }
                             }
                         } catch (Exception e) {
                             String fbTitle = npTitle != null ? npTitle.getText().toString() : "";
                             String fbArtist = npArtist != null ? npArtist.getText().toString() : "";
-                            fetchLyrics(fbTitle, fbArtist);
+                            if (currentLyrics.isEmpty() || !isSameLyricsSong(fbTitle, fbArtist, currentNpUri, currentLyricsTrack, currentLyricsArtist, currentLyricsUri)) {
+                                fetchLyrics(fbTitle, fbArtist, currentNpUri, false);
+                            }
                         } finally {
                             stopLoading(checkLoadId);
                         }
@@ -1190,19 +1268,19 @@ public class MainActivity extends Activity {
                         try {
                             String fbTitle = npTitle != null ? npTitle.getText().toString() : "";
                             String fbArtist = npArtist != null ? npArtist.getText().toString() : "";
-                            if (!fbTitle.isEmpty() && !fbTitle.equals("Not Playing") && !fbTitle.equals("Refreshing...") && !fbTitle.equals("Spotify")) {
-                                fetchLyrics(fbTitle, fbArtist);
-                            } else {
-                                if (lyricsContent != null) {
-                                    clearContainerViews(lyricsContent);
-                                    TextView tv = new TextView(MainActivity.this);
-                                    tv.setText("Unable to sync now playing with PC");
-                                    tv.setTextColor(0xFF8892b0);
-                                    tv.setTextSize(18);
-                                    tv.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-                                    tv.setPadding(0, 40, 0, 0);
-                                    lyricsContent.addView(tv);
-                                }
+                            if (!currentLyrics.isEmpty() && isSameLyricsSong(fbTitle, fbArtist, currentNpUri, currentLyricsTrack, currentLyricsArtist, currentLyricsUri)) {
+                                updateLyricsSync(getLivePositionMs());
+                            } else if (!fbTitle.isEmpty() && !fbTitle.equals("Not Playing") && !fbTitle.equals("Refreshing...") && !fbTitle.equals("Spotify")) {
+                                fetchLyrics(fbTitle, fbArtist, currentNpUri, false);
+                            } else if (lyricsContent != null) {
+                                clearContainerViews(lyricsContent);
+                                TextView tv = new TextView(MainActivity.this);
+                                tv.setText("Unable to sync now playing with PC");
+                                tv.setTextColor(0xFF8892b0);
+                                tv.setTextSize(18);
+                                tv.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+                                tv.setPadding(0, 40, 0, 0);
+                                lyricsContent.addView(tv);
                             }
                         } finally {
                             stopLoading(checkLoadId);
@@ -1221,8 +1299,11 @@ public class MainActivity extends Activity {
             if (maxMs > 0 && !isTrackingNpProgress) {
                 int estS = liveMs / 1000;
                 if (currentLengthS > 0 && estS > currentLengthS) estS = currentLengthS;
-                currentPositionS = estS;
-                if (npTimeCurrent != null) npTimeCurrent.setText(formatTime(currentPositionS));
+                if (estS != lastDisplayedSecondS) {
+                    currentPositionS = estS;
+                    lastDisplayedSecondS = estS;
+                    if (npTimeCurrent != null) npTimeCurrent.setText(formatTime(currentPositionS));
+                }
                 if (npProgress != null) {
                     if (npProgress.getMax() != maxMs) npProgress.setMax(maxMs);
                     npProgress.setProgress(liveMs);
@@ -2116,6 +2197,7 @@ public class MainActivity extends Activity {
                 currentPositionS = 0;
                 currentLengthMs = 0;
                 currentLengthS = 0;
+                lastDisplayedSecondS = -1;
                 lastSyncElapsedMs = 0;
                 lastSeekRequestElapsedMs = 0;
                 isNpPlaying = false;
@@ -3018,10 +3100,8 @@ public class MainActivity extends Activity {
                 }
 
                 pb.setVisibility(View.VISIBLE);
-                beginTask(false);
                 api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(artUri), new ApiClient.Callback() {
                     @Override public void onSuccess(String response) {
-                        endTask(2000);
                         try {
                             JSONObject j = new JSONObject(response);
                             loadUrl(j.optString("thumbnail_url", ""));
@@ -3030,7 +3110,6 @@ public class MainActivity extends Activity {
                         }
                     }
                     @Override public void onError(String error) {
-                        endTask(2000);
                         showError("URL missing");
                     }
                 });
@@ -3937,10 +4016,8 @@ public class MainActivity extends Activity {
                             }
                             
                             pb.setVisibility(View.VISIBLE);
-                            beginTask(false);
                             api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(finalArtUriToLoad), new ApiClient.Callback() {
                                 @Override public void onSuccess(String response) {
-                                    endTask(2000);
                                     try {
                                         JSONObject j = new JSONObject(response);
                                         final String imgUrl = j.optString("thumbnail_url", "");
@@ -3973,7 +4050,7 @@ public class MainActivity extends Activity {
                                         } else showError("URL missing");
                                     } catch (Exception e) { showError("URL missing"); }
                                 }
-                                @Override public void onError(String error) { endTask(2000); showError("URL missing"); }
+                                @Override public void onError(String error) { showError("URL missing"); }
                                 
                                 private void showError(String msg) {
                                     pb.setVisibility(View.GONE);
@@ -4194,10 +4271,8 @@ public class MainActivity extends Activity {
                                         }
                                         
                                         pb.setVisibility(View.VISIBLE);
-                                        beginTask(false);
                                         api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(uri), new ApiClient.Callback() {
                                             @Override public void onSuccess(String response) {
-                                                endTask(2000);
                                                 try {
                                                     JSONObject j = new JSONObject(response);
                                                     final String imgUrl = j.optString("thumbnail_url", "");
@@ -4230,7 +4305,7 @@ public class MainActivity extends Activity {
                                                     } else showError("URL missing");
                                                 } catch (Exception e) { showError("URL missing"); }
                                             }
-                                            @Override public void onError(String error) { endTask(2000); showError("URL missing"); }
+                                            @Override public void onError(String error) { showError("URL missing"); }
                                             
                                             private void showError(String msg) {
                                                 pb.setVisibility(View.GONE);
@@ -4906,10 +4981,8 @@ public class MainActivity extends Activity {
             return;
         }
         
-        beginTask(false);
         api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(uri), new ApiClient.Callback() {
             @Override public void onSuccess(String response) {
-                endTask(2000);
                 try {
                     JSONObject json = new JSONObject(response);
                     final String imgUrl = json.optString("thumbnail_url", "");
@@ -4947,7 +5020,7 @@ public class MainActivity extends Activity {
                     }
                 } catch (Exception e) { showErrorState("cannot get url"); }
             }
-            @Override public void onError(String error) { endTask(2000); showErrorState("cannot get url"); }
+            @Override public void onError(String error) { showErrorState("cannot get url"); }
             
             private void loadHighResIfNeeded(final String highResUrl, final String currentImgUrl) {
                 if (highResUrl != null && !highResUrl.isEmpty() && !highResUrl.equals(currentImgUrl)) {
@@ -5040,10 +5113,58 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final java.util.regex.Pattern LRC_LEADING_TAG_PATTERN =
+        java.util.regex.Pattern.compile("^\\s*\\[([^\\]]+)\\]");
+    private static final java.util.regex.Pattern LRC_INLINE_WORD_TAG_PATTERN =
+        java.util.regex.Pattern.compile("<\\d{1,3}:\\d{2}(?:[.,:]\\d{1,3})?>");
+    private static final java.util.regex.Pattern LRC_INLINE_BRACKET_TAG_PATTERN =
+        java.util.regex.Pattern.compile("\\[\\d{1,3}:\\d{2}(?::\\d{2})?(?:[.,:]\\d{1,3})?\\]");
+    private static final java.util.regex.Pattern LRC_OFFSET_PATTERN =
+        java.util.regex.Pattern.compile("^\\s*offset\\s*:\\s*([+-]?\\d+)\\s*$", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern LRC_META_PATTERN =
+        java.util.regex.Pattern.compile("^\\s*(?:[a-zA-Z]{1,12}\\s*:.*|#.*)$");
+
+    private static String normalizeSongPart(String s) {
+        if (s == null) return "";
+        return s.trim().toLowerCase(java.util.Locale.US).replaceAll("\\s+", " ");
+    }
+
+    private static String primaryArtistPart(String artist) {
+        String norm = normalizeSongPart(artist);
+        int comma = norm.indexOf(',');
+        if (comma > 0) norm = norm.substring(0, comma).trim();
+        return norm;
+    }
+
+    private static boolean isSameLyricsSong(
+        String titleA, String artistA, String uriA,
+        String titleB, String artistB, String uriB
+    ) {
+        String uA = uriA != null ? uriA.trim() : "";
+        String uB = uriB != null ? uriB.trim() : "";
+        if (!uA.isEmpty() && !uB.isEmpty()) {
+            return uA.equals(uB);
+        }
+        String tA = normalizeSongPart(titleA);
+        String tB = normalizeSongPart(titleB);
+        if (tA.isEmpty() || !tA.equals(tB)) {
+            return false;
+        }
+        String aA = normalizeSongPart(artistA);
+        String aB = normalizeSongPart(artistB);
+        if (aA.equals(aB)) {
+            return true;
+        }
+        String pA = primaryArtistPart(aA);
+        String pB = primaryArtistPart(aB);
+        return !pA.isEmpty() && pA.equals(pB);
+    }
+
     private void cancelLyricsSearch() {
         lyricsSearchGeneration++;
         currentlyFetchingLyricsTrack = "";
         currentlyFetchingLyricsArtist = "";
+        currentlyFetchingLyricsUri = "";
         if (currentLyricsLoadId != -1) {
             int oldId = currentLyricsLoadId;
             currentLyricsLoadId = -1;
@@ -5080,9 +5201,11 @@ public class MainActivity extends Activity {
                         public void onClick(View v) {
                             currentLyricsTrack = "";
                             currentLyricsArtist = "";
+                            currentLyricsUri = "";
+                            currentLyricsFailed = false;
                             String curTitle = npTitle != null ? npTitle.getText().toString() : track;
                             String curArtist = npArtist != null ? npArtist.getText().toString() : artist;
-                            fetchLyrics(curTitle, curArtist);
+                            fetchLyrics(curTitle, curArtist, currentNpUri, true);
                         }
                     });
                     lyricsContent.addView(retryBtn);
@@ -5092,12 +5215,21 @@ public class MainActivity extends Activity {
     }
 
     private void fetchLyrics(final String track, final String artist) {
-        if (track == null || track.isEmpty() || artist == null || artist.isEmpty() || 
-            track.equalsIgnoreCase("Advertisement") || artist.equalsIgnoreCase("Advertisement") ||
-            track.equals("Not Playing") || track.equals("Refreshing...") || track.equals("Spotify")) {
+        fetchLyrics(track, artist, currentNpUri, false);
+    }
+
+    private void fetchLyrics(final String track, final String artist, final String uri, final boolean forceRetry) {
+        final String cleanTrack = track != null ? track.trim() : "";
+        final String cleanArtist = artist != null ? artist.trim() : "";
+        final String cleanUri = uri != null ? uri.trim() : "";
+        if (cleanTrack.isEmpty() || cleanArtist.isEmpty() ||
+            cleanTrack.equalsIgnoreCase("Advertisement") || cleanArtist.equalsIgnoreCase("Advertisement") ||
+            cleanTrack.equals("Not Playing") || cleanTrack.equals("Refreshing...") || cleanTrack.equals("Spotify")) {
             cancelLyricsSearch();
             currentLyricsTrack = "";
             currentLyricsArtist = "";
+            currentLyricsUri = "";
+            currentLyricsFailed = false;
             currentLyrics.clear();
             currentLyricLineIndex = -1;
             if (lyricsContent != null) {
@@ -5105,17 +5237,33 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (track.equals(currentLyricsTrack) && artist.equals(currentLyricsArtist) && currentLyrics.size() > 0) {
-            return;
-        }
-        if (track.equals(currentlyFetchingLyricsTrack) && artist.equals(currentlyFetchingLyricsArtist)) {
-            return;
+        if (!forceRetry) {
+            if (isSameLyricsSong(cleanTrack, cleanArtist, cleanUri, currentLyricsTrack, currentLyricsArtist, currentLyricsUri)) {
+                if (currentLyricsUri.isEmpty() && !cleanUri.isEmpty()) {
+                    currentLyricsUri = cleanUri;
+                }
+                if (currentLyrics.size() > 0) {
+                    updateLyricsSync(getLivePositionMs());
+                    return;
+                }
+                if (currentLyricsFailed) {
+                    return;
+                }
+            }
+            if (isSameLyricsSong(cleanTrack, cleanArtist, cleanUri, currentlyFetchingLyricsTrack, currentlyFetchingLyricsArtist, currentlyFetchingLyricsUri)) {
+                if (currentlyFetchingLyricsUri.isEmpty() && !cleanUri.isEmpty()) {
+                    currentlyFetchingLyricsUri = cleanUri;
+                }
+                return;
+            }
         }
 
         cancelLyricsSearch();
         final int myGen = ++lyricsSearchGeneration;
-        currentlyFetchingLyricsTrack = track;
-        currentlyFetchingLyricsArtist = artist;
+        currentlyFetchingLyricsTrack = cleanTrack;
+        currentlyFetchingLyricsArtist = cleanArtist;
+        currentlyFetchingLyricsUri = cleanUri;
+        currentLyricsFailed = false;
         currentLyrics.clear();
         currentLyricLineIndex = -1;
 
@@ -5136,18 +5284,20 @@ public class MainActivity extends Activity {
         if (api == null) {
             currentlyFetchingLyricsTrack = "";
             currentlyFetchingLyricsArtist = "";
+            currentlyFetchingLyricsUri = "";
             return;
         }
 
         final int loadId = startLoading("Searching for lyrics on " + sourceNames[0] + " 1/" + sourceNames.length + "...");
         currentLyricsLoadId = loadId;
 
-        fetchLyricsFromSource(track, artist, 0, sourceIds, sourceNames, loadId, myGen, loadingTv);
+        fetchLyricsFromSource(cleanTrack, cleanArtist, cleanUri, 0, sourceIds, sourceNames, loadId, myGen, loadingTv);
     }
 
     private void fetchLyricsFromSource(
         final String track,
         final String artist,
+        final String uri,
         final int stepIndex,
         final int[] sourceIds,
         final String[] sourceNames,
@@ -5185,38 +5335,53 @@ public class MainActivity extends Activity {
                         if (data != null) {
                             JSONArray timedLyrics = data.optJSONArray("timed_lyrics");
                             if (timedLyrics != null && timedLyrics.length() > 0) {
-                                currentLyrics.clear();
+                                java.util.List<LyricLine> parsedTimed = new java.util.ArrayList<LyricLine>();
                                 for (int i = 0; i < timedLyrics.length(); i++) {
                                     JSONObject obj = timedLyrics.optJSONObject(i);
                                     if (obj != null) {
                                         int timeMs = obj.optInt("start_time", -1);
-                                        String text = obj.optString("text", "");
-                                        currentLyrics.add(new LyricLine(timeMs, text));
+                                        String text = stripInlineLrcTags(obj.optString("text", "")).trim();
+                                        if (!text.isEmpty() && timeMs >= 0) {
+                                            parsedTimed.add(new LyricLine(timeMs, text));
+                                        }
                                     }
                                 }
-                                if (!currentLyrics.isEmpty()) {
+                                if (!parsedTimed.isEmpty()) {
+                                    sortLyricLines(parsedTimed);
+                                    currentLyrics.clear();
+                                    currentLyrics.addAll(parsedTimed);
                                     found = true;
                                     currentlyFetchingLyricsTrack = "";
                                     currentlyFetchingLyricsArtist = "";
+                                    currentlyFetchingLyricsUri = "";
                                     currentLyricsTrack = track;
                                     currentLyricsArtist = artist;
+                                    currentLyricsUri = !uri.isEmpty() ? uri : currentNpUri;
+                                    currentLyricsFailed = false;
                                     if (currentLyricsLoadId == loadId) currentLyricsLoadId = -1;
                                     stopLoading(loadId);
                                     renderLyrics();
                                     return;
                                 }
-                            } else {
-                                String synced = data.optString("lyrics", "");
-                                boolean hasTimestamps = data.optBoolean("hasTimestamps", true);
-                                if (!synced.trim().isEmpty()) {
+                            }
+                            String synced = data.optString("lyrics", "");
+                            boolean hasTimestamps = data.optBoolean("hasTimestamps", true);
+                            if (!synced.trim().isEmpty()) {
+                                java.util.List<LyricLine> parsedLines = parseLrcLines(synced, hasTimestamps, currentLengthMs);
+                                if (!parsedLines.isEmpty()) {
+                                    currentLyrics.clear();
+                                    currentLyrics.addAll(parsedLines);
                                     found = true;
                                     currentlyFetchingLyricsTrack = "";
                                     currentlyFetchingLyricsArtist = "";
+                                    currentlyFetchingLyricsUri = "";
                                     currentLyricsTrack = track;
                                     currentLyricsArtist = artist;
+                                    currentLyricsUri = !uri.isEmpty() ? uri : currentNpUri;
+                                    currentLyricsFailed = false;
                                     if (currentLyricsLoadId == loadId) currentLyricsLoadId = -1;
                                     stopLoading(loadId);
-                                    parseLrc(synced, hasTimestamps);
+                                    renderLyrics();
                                     return;
                                 }
                             }
@@ -5240,12 +5405,15 @@ public class MainActivity extends Activity {
             private void advanceOrFinish() {
                 if (myGen != lyricsSearchGeneration) return;
                 if (stepIndex + 1 < sourceIds.length) {
-                    fetchLyricsFromSource(track, artist, stepIndex + 1, sourceIds, sourceNames, loadId, myGen, loadingTv);
+                    fetchLyricsFromSource(track, artist, uri, stepIndex + 1, sourceIds, sourceNames, loadId, myGen, loadingTv);
                 } else {
                     currentlyFetchingLyricsTrack = "";
                     currentlyFetchingLyricsArtist = "";
+                    currentlyFetchingLyricsUri = "";
                     currentLyricsTrack = track;
                     currentLyricsArtist = artist;
+                    currentLyricsUri = !uri.isEmpty() ? uri : currentNpUri;
+                    currentLyricsFailed = true;
                     if (currentLyricsLoadId == loadId) currentLyricsLoadId = -1;
                     stopLoading(loadId);
                     showLyricsNotFound(track, artist);
@@ -5254,29 +5422,161 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void parseLrc(String lrc, boolean hasTimestamps) {
-        currentLyrics.clear();
-        String[] lines = lrc.split("\n");
-        for (String line : lines) {
-            if (!hasTimestamps) {
-                currentLyrics.add(new LyricLine(-1, line.trim()));
-            } else if (line.startsWith("[")) {
-                int endBracket = line.indexOf("]");
-                if (endBracket > 0) {
-                    String timeStr = line.substring(1, endBracket);
-                    String text = line.substring(endBracket + 1).trim();
-                    String[] parts = timeStr.split(":");
-                    if (parts.length >= 2) {
+    private static String stripInlineLrcTags(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String cleaned = LRC_INLINE_WORD_TAG_PATTERN.matcher(text).replaceAll("");
+        cleaned = LRC_INLINE_BRACKET_TAG_PATTERN.matcher(cleaned).replaceAll("");
+        return cleaned.replaceAll("\\s+", " ").trim();
+    }
+
+    private static int parseLrcTimestampMs(String body, boolean preferHms) {
+        if (body == null) return -1;
+        String s = body.trim().replace("..", ".").replace(",", ".");
+        if (s.isEmpty()) return -1;
+        String[] parts = s.split(":");
+        try {
+            if (parts.length == 2) {
+                int mins = Integer.parseInt(parts[0].trim());
+                double secs = Double.parseDouble(parts[1].trim());
+                if (mins < 0 || secs < 0) return -1;
+                return (int) Math.round((mins * 60.0 + secs) * 1000.0);
+            } else if (parts.length == 3) {
+                String p0 = parts[0].trim();
+                String p1 = parts[1].trim();
+                String p2 = parts[2].trim();
+                if (p2.indexOf('.') >= 0) {
+                    int hrs = Integer.parseInt(p0);
+                    int mins = Integer.parseInt(p1);
+                    double secs = Double.parseDouble(p2);
+                    if (hrs < 0 || mins < 0 || secs < 0) return -1;
+                    return (int) Math.round((hrs * 3600.0 + mins * 60.0 + secs) * 1000.0);
+                }
+                int a = Integer.parseInt(p0);
+                int b = Integer.parseInt(p1);
+                int c = Integer.parseInt(p2);
+                if (a < 0 || b < 0 || c < 0) return -1;
+                if (!preferHms || c >= 60) {
+                    double frac = p2.length() <= 3 ? Double.parseDouble("0." + p2) : (c / 1000.0);
+                    return (int) Math.round((a * 60.0 + b + frac) * 1000.0);
+                }
+                return (a * 3600 + b * 60 + c) * 1000;
+            }
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
+    private static void sortLyricLines(java.util.List<LyricLine> list) {
+        java.util.Collections.sort(list, new java.util.Comparator<LyricLine>() {
+            @Override
+            public int compare(LyricLine a, LyricLine b) {
+                if (a.timeMs < b.timeMs) return -1;
+                if (a.timeMs > b.timeMs) return 1;
+                return 0;
+            }
+        });
+    }
+
+    private static java.util.List<LyricLine> parseLrcLines(String lrc, boolean hasTimestamps, int totalDurationMs) {
+        java.util.List<LyricLine> result = new java.util.ArrayList<LyricLine>();
+        if (lrc == null) return result;
+        String clean = lrc;
+        if (clean.startsWith("\uFEFF")) {
+            clean = clean.substring(1);
+        }
+        String[] lines = clean.split("\\r?\\n");
+        boolean preferHms = totalDurationMs >= 3600000;
+        int offsetMs = 0;
+
+        if (hasTimestamps) {
+            for (String rawLine : lines) {
+                String line = rawLine.trim();
+                if (line.isEmpty()) continue;
+                java.util.List<Integer> timestamps = new java.util.ArrayList<Integer>();
+                int pos = 0;
+                boolean skipLine = false;
+                while (pos < line.length()) {
+                    java.util.regex.Matcher m = LRC_LEADING_TAG_PATTERN.matcher(line.substring(pos));
+                    if (!m.find()) break;
+                    String tagBody = m.group(1);
+                    java.util.regex.Matcher offM = LRC_OFFSET_PATTERN.matcher(tagBody);
+                    if (offM.matches()) {
                         try {
-                            int min = Integer.parseInt(parts[0].trim());
-                            double sec = Double.parseDouble(parts[1].trim());
-                            int timeMs = (int) Math.round((min * 60.0 + sec) * 1000.0);
-                            currentLyrics.add(new LyricLine(timeMs, text));
-                        } catch (Exception e) { }
+                            offsetMs = Integer.parseInt(offM.group(1));
+                        } catch (Exception ignored) {}
+                        pos += m.end();
+                        if (line.substring(pos).trim().isEmpty()) {
+                            skipLine = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    int tsMs = parseLrcTimestampMs(tagBody, preferHms);
+                    if (tsMs >= 0) {
+                        timestamps.add(tsMs);
+                        pos += m.end();
+                        continue;
+                    }
+                    if (timestamps.isEmpty() && LRC_META_PATTERN.matcher(tagBody).matches()) {
+                        pos += m.end();
+                        if (line.substring(pos).trim().isEmpty()) {
+                            skipLine = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if (skipLine || timestamps.isEmpty()) continue;
+                String text = stripInlineLrcTags(line.substring(pos));
+                if (!text.isEmpty()) {
+                    for (int tIdx = 0; tIdx < timestamps.size(); tIdx++) {
+                        int adjustedMs = Math.max(0, timestamps.get(tIdx) - offsetMs);
+                        result.add(new LyricLine(adjustedMs, text));
                     }
                 }
             }
+            if (!result.isEmpty()) {
+                sortLyricLines(result);
+                return result;
+            }
         }
+
+        // Plain/unsynced fallback (either hasTimestamps == false or source returned plain text)
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            int pos = 0;
+            boolean skipMeta = false;
+            int tsCount = 0;
+            while (pos < line.length()) {
+                java.util.regex.Matcher m = LRC_LEADING_TAG_PATTERN.matcher(line.substring(pos));
+                if (!m.find()) break;
+                String tagBody = m.group(1);
+                if (parseLrcTimestampMs(tagBody, preferHms) >= 0) {
+                    tsCount++;
+                    pos += m.end();
+                } else if (tsCount == 0 && (LRC_OFFSET_PATTERN.matcher(tagBody).matches() || LRC_META_PATTERN.matcher(tagBody).matches())) {
+                    pos += m.end();
+                    if (line.substring(pos).trim().isEmpty()) {
+                        skipMeta = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (skipMeta) continue;
+            String text = stripInlineLrcTags(line.substring(pos));
+            if (!text.isEmpty()) {
+                result.add(new LyricLine(-1, text));
+            }
+        }
+        return result;
+    }
+
+    private void parseLrc(String lrc, boolean hasTimestamps) {
+        currentLyrics.clear();
+        currentLyrics.addAll(parseLrcLines(lrc, hasTimestamps, currentLengthMs));
         renderLyrics();
     }
 

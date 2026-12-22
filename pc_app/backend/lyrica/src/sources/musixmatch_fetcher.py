@@ -20,7 +20,7 @@ Strategy:
 import asyncio
 import os
 from src.logger import get_logger
-from .base_fetcher import BaseFetcher, build_result, parse_lrc
+from .base_fetcher import BaseFetcher, build_result, parse_lrc, strip_lrc_timestamps
 
 logger = get_logger("musixmatch_fetcher")
 
@@ -83,11 +83,7 @@ class MusixmatchFetcher(BaseFetcher):
         timed = None
         if is_lrc:
             timed = parse_lrc(lrc_text)
-            plain_text = "\n".join(
-                line.split("]", 1)[-1].strip()
-                for line in lrc_text.splitlines()
-                if "]" in line and line.split("]", 1)[-1].strip()
-            )
+            plain_text = strip_lrc_timestamps(lrc_text)
         else:
             plain_text = lrc_text.strip()
 

@@ -63,6 +63,31 @@ class SpotifyControl:
     _last_seek_pre_pos_ms = 0
     _last_seek_was_playing = False
     _last_seek_is_active = False
+    _smtc_pll_active = False
+    _smtc_pll_key = None
+    _smtc_pll_playing = False
+    _smtc_pll_pos_ms = 0
+    _smtc_pll_mono = 0.0
+    _smtc_pll_raw_tl = None
+
+    @staticmethod
+    def _reset_smtc_pll() -> None:
+        SpotifyControl._smtc_pll_active = False
+        SpotifyControl._smtc_pll_key = None
+        SpotifyControl._smtc_pll_playing = False
+        SpotifyControl._smtc_pll_pos_ms = 0
+        SpotifyControl._smtc_pll_mono = 0.0
+        SpotifyControl._smtc_pll_raw_tl = None
+
+    @staticmethod
+    def _with_timing_fields(payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            return payload
+        pos_ms = max(0, int(payload.get("position_ms", 0) or 0))
+        payload["ms_into_second"] = pos_ms % 1000
+        payload["ms_to_next_second"] = 1000 - (pos_ms % 1000)
+        payload["server_mono_ms"] = int(round(time.monotonic() * 1000.0))
+        return payload
     _last_metadata = {
         "playing": False,
         "artist": "",
@@ -171,12 +196,14 @@ class SpotifyControl:
     @staticmethod
     def next_track() -> None:
         SpotifyControl._last_seek_is_active = False
+        SpotifyControl._reset_smtc_pll()
         SpotifyControl._run_cli(["next"])
         time.sleep(0.25)
 
     @staticmethod
     def prev_track() -> None:
         SpotifyControl._last_seek_is_active = False
+        SpotifyControl._reset_smtc_pll()
         SpotifyControl._run_cli(["previous"])
         time.sleep(0.25)
 
@@ -268,7 +295,18 @@ class SpotifyControl:
 
         if smtc_confirmed:
             SpotifyControl._last_seek_is_active = False
+            SpotifyControl._smtc_pll_active = True
+            SpotifyControl._smtc_pll_key = (
+                SpotifyControl._last_metadata.get("title", ""),
+                SpotifyControl._last_metadata.get("artist", ""),
+                len_ms,
+            )
+            SpotifyControl._smtc_pll_playing = is_playing
+            SpotifyControl._smtc_pll_pos_ms = confirmed_pos_ms
+            SpotifyControl._smtc_pll_mono = anchor_mono
+            SpotifyControl._smtc_pll_raw_tl = None
         else:
+            SpotifyControl._reset_smtc_pll()
             SpotifyControl._last_seek_time = time.time()
             SpotifyControl._last_seek_mono = anchor_mono
             SpotifyControl._last_seek_anchor_mono = anchor_mono
@@ -291,7 +329,7 @@ class SpotifyControl:
             SpotifyControl._last_metadata["length_ms"] = len_ms
             SpotifyControl._last_metadata["length_s"] = len_s
 
-        return {
+        return SpotifyControl._with_timing_fields({
             "ok": True,
             "position_ms": confirmed_pos_ms,
             "position_s": pos_s,
@@ -303,7 +341,7 @@ class SpotifyControl:
             "pc_pre_gap_ms": pre_gap_ms,
             "smtc_age_ms": smtc_age_ms,
             "client_uplink_ms": max(0, int(client_uplink_ms)),
-        }
+        })
 
     @staticmethod
     def get_user_id() -> str:
@@ -344,6 +382,7 @@ class SpotifyControl:
     @staticmethod
     def play_uri(uri: str) -> None:
         SpotifyControl._last_seek_is_active = False
+        SpotifyControl._reset_smtc_pll()
         target_uri = (uri or "").strip()
         if target_uri.startswith("spotify:track:"):
             SpotifyControl._last_context_uri = ""
@@ -1042,8 +1081,13 @@ class SpotifyControl:
                             pos_s = pos_ms // 1000
 
                     raw_smtc_pos_ms = pos_ms
+                    raw_tl_sig = (
+                        round(tl.position.total_seconds(), 4) if (tl and tl.position is not None) else None,
+                        str(tl.last_updated_time) if (tl and tl.last_updated_time is not None) else None,
+                    )
 
                     # Reconcile recent seeks if SMTC timeline hasn't caught up yet
+                    seek_reconciled = False
                     if (not ignore_active_seek) and SpotifyControl._last_seek_is_active:
                         if SpotifyControl._last_seek_was_playing:
                             SpotifyControl._last_seek_pos_ms += int(
@@ -1079,6 +1123,47 @@ class SpotifyControl:
                         else:
                             pos_ms = SpotifyControl._last_seek_pos_ms
                             pos_s = pos_ms // 1000
+                            seek_reconciled = True
+
+                    # Smooth Windows SMTC quantization/event jitter on continuous playback
+                    if (not ignore_active_seek) and (not seek_reconciled):
+                        pll_key = (title, artist, len_ms)
+                        if (
+                            is_playing
+                            and title
+                            and SpotifyControl._smtc_pll_active
+                            and SpotifyControl._smtc_pll_playing
+                            and SpotifyControl._smtc_pll_key == pll_key
+                        ):
+                            pred_ms = SpotifyControl._smtc_pll_pos_ms + int(
+                                round(max(0.0, sampled_mono - SpotifyControl._smtc_pll_mono) * 1000.0)
+                            )
+                            if len_ms > 0:
+                                pred_ms = max(0, min(pred_ms, len_ms))
+                            if raw_tl_sig == SpotifyControl._smtc_pll_raw_tl:
+                                smoothed_ms = pred_ms
+                            else:
+                                drift = raw_smtc_pos_ms - pred_ms
+                                if abs(drift) >= 1200:
+                                    smoothed_ms = raw_smtc_pos_ms
+                                elif abs(drift) > 80:
+                                    smoothed_ms = pred_ms + int(round(drift * 0.25))
+                                else:
+                                    smoothed_ms = pred_ms
+                            if len_ms > 0:
+                                smoothed_ms = max(0, min(smoothed_ms, len_ms))
+                            SpotifyControl._smtc_pll_pos_ms = smoothed_ms
+                            SpotifyControl._smtc_pll_mono = sampled_mono
+                            SpotifyControl._smtc_pll_raw_tl = raw_tl_sig
+                            pos_ms = smoothed_ms
+                            pos_s = pos_ms // 1000
+                        else:
+                            SpotifyControl._smtc_pll_active = bool(title)
+                            SpotifyControl._smtc_pll_key = pll_key
+                            SpotifyControl._smtc_pll_playing = is_playing
+                            SpotifyControl._smtc_pll_pos_ms = pos_ms
+                            SpotifyControl._smtc_pll_mono = sampled_mono
+                            SpotifyControl._smtc_pll_raw_tl = raw_tl_sig
 
                     return {
                         "title": title,
@@ -1112,12 +1197,12 @@ class SpotifyControl:
                 pos_ms += extra
                 if len_ms > 0:
                     pos_ms = min(pos_ms, len_ms)
-            return {
+            return SpotifyControl._with_timing_fields({
                 "position_s": pos_ms // 1000,
                 "length_s": len_ms // 1000,
                 "position_ms": pos_ms,
                 "length_ms": len_ms,
-            }
+            })
         
         # Fallback if SMTC unavailable but seek was active
         if (
@@ -1131,19 +1216,19 @@ class SpotifyControl:
             len_ms = SpotifyControl._last_metadata.get("length_ms", 0)
             if len_ms > 0:
                 est_ms = min(est_ms, len_ms)
-            return {
+            return SpotifyControl._with_timing_fields({
                 "position_s": est_ms // 1000,
                 "length_s": SpotifyControl._last_metadata.get("length_s", 0),
                 "position_ms": est_ms,
                 "length_ms": len_ms,
-            }
+            })
         
-        return {
+        return SpotifyControl._with_timing_fields({
             "position_s": SpotifyControl._last_metadata.get("position_s", 0),
             "length_s": SpotifyControl._last_metadata.get("length_s", 0),
             "position_ms": SpotifyControl._last_metadata.get("position_ms", 0),
             "length_ms": SpotifyControl._last_metadata.get("length_ms", 0),
-        }
+        })
 
     @staticmethod
     def get_now_playing(force_fetch: bool = False) -> dict:
@@ -1195,7 +1280,7 @@ class SpotifyControl:
                     SpotifyControl._last_metadata["length_ms"] = len_ms
                     SpotifyControl._last_metadata["shuffle"] = shuffle
                     SpotifyControl._last_metadata["repeat"] = repeat
-                    return dict(SpotifyControl._last_metadata)
+                    return SpotifyControl._with_timing_fields(dict(SpotifyControl._last_metadata))
 
                 # Song has changed or boundary check: Enrich with CLI for URI, Artwork, Context, and Ad state
                 cli_output = SpotifyControl._run_cli(["now-playing", "--format", "json"])
@@ -1357,14 +1442,14 @@ class SpotifyControl:
                     "repeat": repeat,
                     "is_ad": is_ad,
                 }
-                return dict(SpotifyControl._last_metadata)
+                return SpotifyControl._with_timing_fields(dict(SpotifyControl._last_metadata))
 
             # Fallback when SMTC is unavailable (CLI only fallback)
             output = SpotifyControl._run_cli(["now-playing", "--format", "json"])
             if not output:
                 if not SpotifyControl.is_running():
-                    return {"playing": False, "artist": "", "title": "Not Playing", "album": "", "uri": "", "artwork": "", "position_s": 0, "length_s": 0, "position_ms": 0, "length_ms": 0, "shuffle": False, "repeat": 0, "context": "", "context_uri": "", "is_ad": False}
-                return SpotifyControl._last_metadata
+                    return SpotifyControl._with_timing_fields({"playing": False, "artist": "", "title": "Not Playing", "album": "", "uri": "", "artwork": "", "position_s": 0, "length_s": 0, "position_ms": 0, "length_ms": 0, "shuffle": False, "repeat": 0, "context": "", "context_uri": "", "is_ad": False})
+                return SpotifyControl._with_timing_fields(dict(SpotifyControl._last_metadata))
 
             # Parse CLI output when SMTC is unavailable
             data = json.loads(output)
@@ -1429,7 +1514,7 @@ class SpotifyControl:
                 "repeat": 0,
                 "is_ad": is_ad
             }
-            return SpotifyControl._last_metadata
+            return SpotifyControl._with_timing_fields(dict(SpotifyControl._last_metadata))
 
         except Exception as e:
             print(f"SpotifyControl error: {e}")

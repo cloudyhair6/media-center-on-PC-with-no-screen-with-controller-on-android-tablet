@@ -8,7 +8,7 @@ from urllib3.util.retry import Retry
 
 from src.config import LRCLIB_API_URL
 from src.logger import get_logger
-from .base_fetcher import BaseFetcher, get_http_client, parse_lrc, build_result
+from .base_fetcher import BaseFetcher, get_http_client, parse_lrc, strip_lrc_timestamps, build_result
 
 logger = get_logger("lrclib_fetcher")
 
@@ -59,9 +59,11 @@ class LRCLIBFetcher(BaseFetcher):
                 else data.get("plainLyrics")
             )
             if not lyrics:
-                # If synced lyrics not available, fall back to plain
+                # If synced lyrics not available, fall back to plain (or strip LRC when plain missing)
                 if timestamps:
                     lyrics = data.get("plainLyrics")
+                elif data.get("syncedLyrics"):
+                    lyrics = strip_lrc_timestamps(data["syncedLyrics"])
                 if not lyrics:
                     logger.info("LRCLIB: no lyrics content in response")
                     return None
@@ -69,7 +71,9 @@ class LRCLIBFetcher(BaseFetcher):
             # ── Step 3: parse synced lyrics ──────────────────────────────────
             timed = None
             if timestamps and data.get("syncedLyrics"):
-                timed = parse_lrc(data["syncedLyrics"], data.get("duration"))
+                raw_dur = data.get("duration")
+                dur_ms = int(round(float(raw_dur) * 1000)) if raw_dur else None
+                timed = parse_lrc(data["syncedLyrics"], dur_ms)
             
             return build_result(
                 source="lrclib",
