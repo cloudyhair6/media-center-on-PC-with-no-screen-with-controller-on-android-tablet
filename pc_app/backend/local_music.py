@@ -18,6 +18,8 @@ import logging
 import threading
 import subprocess
 import string
+import re
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from pathlib import Path
@@ -33,14 +35,21 @@ if str(_INDEXER_DIR) not in sys.path:
 try:
     from media_scanner.storage import StorageManager, DEFAULT_SONGS_JSON, DEFAULT_UNINDEXED_JSON
     from media_scanner.scanner import AudioIndexer, ScanResult
-    from media_scanner.metadata import AudioMetadata, VLCMetadataEnricher, format_seconds
+    from media_scanner.metadata import AudioMetadata, MetadataExtractor, VLCMetadataEnricher, format_seconds
     from media_scanner.player import BaseAudioPlayer, get_best_player
-    from media_scanner.artwork import AlbumArtManager
+    from media_scanner.artwork import AlbumArtManager, is_polluted_art_path, is_unknown_value
     from media_scanner.writer import AudioMetadataWriter
     INDEXER_AVAILABLE = True
 except Exception as e:
     logger.warning(f"PyMusicIndexer import error: {e}")
     INDEXER_AVAILABLE = False
+
+    def is_unknown_value(val: Optional[str]) -> bool:
+        s = (val or "").strip().lower()
+        return (not s) or s in ("unknown", "unknown artist", "unknown album", "untitled", "various", "various artists")
+
+    def is_polluted_art_path(art_path: Optional[str]) -> bool:
+        return not art_path or not os.path.isfile(str(art_path))
 
 
 class LocalMusicManager:
@@ -64,6 +73,7 @@ class LocalMusicManager:
         self._playback_monitor_started = False
         self._art_cache: OrderedDict[str, Tuple[str, bytes]] = OrderedDict()
         self._art_cache_lock = threading.Lock()
+        self._embedded_art_presence_cache: Dict[str, bool] = {}
         self._songs_cache_key: Optional[Tuple[int, int]] = None
         self._songs_cache: List[Dict[str, Any]] = []
         self._songs_cache_lock = threading.Lock()
@@ -82,11 +92,18 @@ class LocalMusicManager:
         self._is_fingerprinting = False
         self._fingerprint_progress: Dict[str, Any] = {
             "status": "idle",
+            "phase": "",
+            "step_detail": "",
             "progress_percent": 0,
             "current_file": "",
             "current_file_index": 0,
             "total_files": 0,
             "enriched_count": 0,
+            "tags_verified_count": 0,
+            "art_found_count": 0,
+            "tags_saved_count": 0,
+            "still_missing_art_count": 0,
+            "still_missing_tags_count": 0,
         }
 
         self._gui_process: Optional[subprocess.Popen] = None
@@ -254,50 +271,382 @@ class LocalMusicManager:
 
         return []
 
-    def _song_has_art(self, s: Dict[str, Any], dir_art_cache: Optional[Dict[str, bool]] = None) -> bool:
-        if s.get("has_album_art") or s.get("album_art_web_url"):
-            return True
-        art_path = s.get("album_art_path") or ""
-        if art_path:
-            if art_path.startswith("file:///"):
-                art_path = art_path[8:].replace("/", os.sep)
-            if os.path.isfile(art_path):
-                return True
-        artist = (s.get("contributing_artists") or s.get("artist") or "").strip()
-        album = (s.get("album") or "").strip()
-        if INDEXER_AVAILABLE and artist and not artist.lower().startswith("unknown"):
+    def _has_embedded_art_fast(self, file_path: str) -> bool:
+        if not file_path or not os.path.isfile(file_path):
+            return False
+        try:
+            st = os.stat(file_path)
+            ck = f"{os.path.normcase(os.path.abspath(file_path))}|{st.st_mtime_ns}|{st.st_size}"
+            cached = self._embedded_art_presence_cache.get(ck)
+            if cached is not None:
+                return cached
+            has_emb = self._extract_embedded_art(file_path) is not None
+            if len(self._embedded_art_presence_cache) > 5000:
+                self._embedded_art_presence_cache.clear()
+            self._embedded_art_presence_cache[ck] = has_emb
+            return has_emb
+        except Exception:
+            return False
+
+    def _is_valid_song_art_path(self, art_path: str, song_file_path: str, album: str) -> bool:
+        if not art_path:
+            return False
+        p = str(art_path).strip()
+        if p.startswith("file:///"):
+            p = urllib.parse.unquote(p[8:]).replace("/", os.sep)
+        if is_polluted_art_path(p):
+            return False
+        # If art_path sits in the same directory as the audio file, ensure it passes find_local_artwork rules
+        if song_file_path and INDEXER_AVAILABLE:
             try:
-                if AlbumArtManager.get_cached_image_url(artist, album):
-                    return True
-                if album and not album.lower().startswith("unknown"):
-                    if AlbumArtManager.find_vlc_cached_art(artist, album):
-                        return True
+                song_dir = os.path.normcase(os.path.dirname(os.path.abspath(song_file_path)))
+                art_dir = os.path.normcase(os.path.dirname(os.path.abspath(p)))
+                if song_dir == art_dir:
+                    valid_local = AlbumArtManager.find_local_artwork(song_file_path, album=album)
+                    return bool(valid_local and os.path.normcase(os.path.abspath(valid_local)) == os.path.normcase(os.path.abspath(p)))
             except Exception:
                 pass
+        return True
+
+    def _song_has_art(self, s: Dict[str, Any], dir_art_cache: Optional[Dict[str, str]] = None) -> bool:
+        """Strictly verify whether THIS specific song has real album art (never borrowing unrelated shared images)."""
         file_path = s.get("file_path") or ""
-        if file_path and INDEXER_AVAILABLE:
-            folder = os.path.dirname(os.path.abspath(file_path))
-            if dir_art_cache is not None and folder in dir_art_cache:
-                return dir_art_cache[folder]
-            found = False
+        title = (s.get("title") or "").strip()
+        artist = (s.get("contributing_artists") or s.get("artist") or "").strip()
+        album = (s.get("album") or "").strip()
+
+        # 1. Explicit valid non-polluted art file path
+        art_path = (s.get("album_art_path") or "").strip()
+        if art_path and self._is_valid_song_art_path(art_path, file_path, album):
+            return True
+
+        # 2. Embedded cover art inside the audio file itself
+        if file_path and self._has_embedded_art_fast(file_path):
+            return True
+
+        # 3. Valid web URL (only if artist or title is actually known)
+        web_url = (s.get("album_art_web_url") or "").strip()
+        if web_url.startswith(("http://", "https://")) and (not is_unknown_value(artist) or not is_unknown_value(title)):
+            return True
+
+        # 4. Cached URL or VLC cache (strictly for known artist + known album/title)
+        if INDEXER_AVAILABLE:
             try:
-                found = bool(AlbumArtManager.find_local_artwork(file_path))
+                if AlbumArtManager.get_cached_image_url(artist, album, title):
+                    return True
+                if AlbumArtManager.find_vlc_cached_art(artist, album):
+                    return True
             except Exception:
-                found = False
+                pass
+
+        # 5. Dedicated album folder or per-song image file
+        if file_path and INDEXER_AVAILABLE:
+            cache_k = f"{os.path.dirname(os.path.abspath(file_path))}|{album.lower()}|{os.path.basename(file_path).lower()}"
+            if dir_art_cache is not None and cache_k in dir_art_cache:
+                return bool(dir_art_cache[cache_k])
+            found_p = ""
+            try:
+                found_p = AlbumArtManager.find_local_artwork(file_path, album=album) or ""
+            except Exception:
+                found_p = ""
             if dir_art_cache is not None:
-                dir_art_cache[folder] = found
-            return found
+                dir_art_cache[cache_k] = found_p
+            return bool(found_p)
+
         return False
 
-    def get_artists(self) -> List[Dict[str, Any]]:
-        """Return grouped list of artists with track counts."""
+    @staticmethod
+    def _compute_quality_info(s: Dict[str, Any]) -> Dict[str, Any]:
+        fp = s.get("file_path") or ""
+        ext_fmt = os.path.splitext(fp)[1].lstrip(".").upper()
+        fmt = (s.get("format") or ext_fmt or "AUDIO").strip().upper()
+        is_lossless = fmt in ("FLAC", "WAV", "ALAC", "AIFF", "AIF", "APE", "WV")
+
+        dur_s = 0.0
+        try:
+            dur_s = float(s.get("duration_seconds") or 0.0)
+        except Exception:
+            dur_s = 0.0
+        size_b = 0
+        try:
+            size_b = int(s.get("file_size_bytes") or 0)
+        except Exception:
+            size_b = 0
+        if size_b <= 0 and fp and os.path.isfile(fp):
+            try:
+                size_b = os.path.getsize(fp)
+            except Exception:
+                size_b = 0
+
+        bitrate = 0
+        try:
+            bitrate = int(s.get("bitrate_kbps") or 0)
+        except Exception:
+            bitrate = 0
+        if bitrate <= 0 and dur_s > 0 and size_b > 0:
+            bitrate = int(round((size_b * 8.0) / dur_s / 1000.0))
+
+        sr_hz = 0
+        try:
+            sr_hz = int(s.get("sample_rate_hz") or 0)
+        except Exception:
+            sr_hz = 0
+
+        bits = 0
+        try:
+            bits = int(s.get("bits_per_sample") or 0)
+        except Exception:
+            bits = 0
+
+        # Build concise badge (for list/search row) & full detail label (for quality popup)
+        short_parts = [fmt]
+        if bits >= 24 and sr_hz > 0:
+            short_parts.append(f"{bits}-bit/{sr_hz / 1000.0:g}kHz")
+        elif bitrate > 0:
+            short_parts.append(f"{bitrate} kbps")
+        elif sr_hz > 0:
+            short_parts.append(f"{sr_hz / 1000.0:g}kHz")
+        short_quality = " ".join(short_parts)
+
+        detail_parts = [fmt]
+        if is_lossless:
+            detail_parts.append("Lossless")
+        if bits > 0 and sr_hz > 0:
+            detail_parts.append(f"{bits}-bit / {sr_hz / 1000.0:g} kHz")
+        elif sr_hz > 0:
+            detail_parts.append(f"{sr_hz / 1000.0:g} kHz")
+        if bitrate > 0:
+            detail_parts.append(f"{bitrate} kbps")
+        size_human = (s.get("file_size_human") or "").strip()
+        if size_human:
+            detail_parts.append(size_human)
+        quality_label = " • ".join(detail_parts)
+
+        eff_bits = bits if bits > 0 else (16 if is_lossless else 0)
+        quality_score = (
+            1 if is_lossless else 0,
+            eff_bits,
+            sr_hz,
+            bitrate,
+            size_b,
+        )
+        return {
+            "format": fmt,
+            "is_lossless": is_lossless,
+            "bitrate_kbps": bitrate,
+            "sample_rate_hz": sr_hz,
+            "bits_per_sample": bits,
+            "file_size_bytes": size_b,
+            "file_size_human": size_human,
+            "short_quality": short_quality,
+            "quality_label": quality_label,
+            "quality_score": quality_score,
+        }
+
+    @staticmethod
+    def _normalize_song_group_title(raw_title: str) -> str:
+        t = (raw_title or "").strip().lower()
+        t = re.sub(
+            r"\s*[\[\(](?:\d+\s*kbps|flac|wav|mp3|aac|m4a|ogg|opus|lossless|hi-res|hd|\d{2}\s*bit.*?)[\]\)]\s*",
+            " ",
+            t,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\s+", " ", t).strip()
+
+    def get_grouped_songs(
+        self,
+        q: str = "",
+        artist: str = "",
+        album: str = "",
+        exact: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Group duplicate songs that differ in audio quality, sort variants Highest -> Lowest, and paginate (50/page)."""
         songs = self.get_songs()
-        dir_art_cache: Dict[str, bool] = {}
+        q_low = (q or "").strip().lower()
+        art_filter = (artist or "").strip().lower()
+        alb_filter = (album or "").strip().lower()
+
+        dir_art_cache: Dict[str, str] = {}
+        enriched_entries: List[Dict[str, Any]] = []
+
+        for s in songs:
+            s_title = (s.get("title") or s.get("file_name") or "Untitled").strip()
+            s_artist = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip() or "Unknown Artist"
+            s_album = (s.get("album") or "").strip()
+            s_album_match = (s_album or "Unknown Album").lower()
+            s_artist_match = s_artist.lower()
+            s_genre = (s.get("genre") or "").lower()
+            q_info = self._compute_quality_info(s)
+
+            if art_filter:
+                if exact:
+                    if art_filter != s_artist_match:
+                        continue
+                elif art_filter != s_artist_match and art_filter not in s_artist_match:
+                    continue
+            if alb_filter:
+                if exact:
+                    if alb_filter != s_album_match:
+                        continue
+                elif alb_filter != s_album_match and alb_filter not in s_album_match:
+                    continue
+            if q_low:
+                haystack = f"{s_title.lower()} {s_artist_match} {s_album.lower()} {s_genre} {q_info['short_quality'].lower()} {q_info['format'].lower()}"
+                if q_low not in haystack:
+                    continue
+
+            dur_s = 0.0
+            try:
+                dur_s = float(s.get("duration_seconds") or 0.0)
+            except Exception:
+                dur_s = 0.0
+
+            enriched_entries.append({
+                "raw": s,
+                "title": s_title,
+                "artist": s_artist,
+                "album": s_album,
+                "duration_seconds": dur_s,
+                "duration_formatted": s.get("duration_formatted") or format_seconds(dur_s),
+                "quality": q_info,
+            })
+
+        # Group matching songs across qualities
+        groups: List[Dict[str, Any]] = []
+        group_index_by_base_key: Dict[str, List[int]] = {}
+
+        for entry in enriched_entries:
+            norm_t = self._normalize_song_group_title(entry["title"])
+            norm_a = re.sub(r"\s+", " ", entry["artist"].strip().lower())
+            is_generic_unknown = is_unknown_value(norm_a) and (
+                not norm_t or re.match(r"^(?:track|audio|untitled)\s*\d*$", norm_t) is not None
+            )
+            if is_generic_unknown:
+                base_key = f"file||{entry['raw'].get('file_path', '')}"
+            else:
+                base_key = f"{norm_a}||{norm_t}"
+
+            placed = False
+            for g_idx in group_index_by_base_key.get(base_key, []):
+                grp = groups[g_idx]
+                ref_dur = grp["ref_duration"]
+                cur_dur = entry["duration_seconds"]
+                # Keep significantly different edits (>8s difference) separate when both durations are known
+                if ref_dur > 0 and cur_dur > 0 and abs(ref_dur - cur_dur) > 8.0:
+                    continue
+                grp["members"].append(entry)
+                if ref_dur <= 0 and cur_dur > 0:
+                    grp["ref_duration"] = cur_dur
+                placed = True
+                break
+
+            if not placed:
+                new_idx = len(groups)
+                sub_suffix = len(group_index_by_base_key.get(base_key, []))
+                stable_key = base_key if sub_suffix == 0 else f"{base_key}||{int(round(entry['duration_seconds']))}"
+                groups.append({
+                    "group_key": stable_key,
+                    "ref_duration": entry["duration_seconds"],
+                    "members": [entry],
+                })
+                group_index_by_base_key.setdefault(base_key, []).append(new_idx)
+
+        total_groups = len(groups)
+        total_raw = len(enriched_entries)
+        paged_groups = groups[offset:offset + limit]
+
+        projected: List[Dict[str, Any]] = []
+        for grp in paged_groups:
+            members = grp["members"]
+            # Sort variants Highest Quality -> Lowest Quality
+            members.sort(key=lambda m: m["quality"]["quality_score"], reverse=True)
+
+            variants_out: List[Dict[str, Any]] = []
+            best_art_path = ""
+            best_art_artist = ""
+            best_art_album = ""
+            any_has_art = False
+            best_album_display = ""
+
+            for idx_v, m in enumerate(members):
+                raw_s = m["raw"]
+                fp = raw_s.get("file_path", "")
+                v_has_art = self._song_has_art(raw_s, dir_art_cache)
+                if v_has_art and not any_has_art:
+                    any_has_art = True
+                    best_art_path = fp
+                    best_art_artist = m["artist"]
+                    best_art_album = m["album"]
+                if not best_album_display and m["album"] and not is_unknown_value(m["album"]):
+                    best_album_display = m["album"]
+
+                q_info = m["quality"]
+                variants_out.append({
+                    "file_path": fp,
+                    "file_name": raw_s.get("file_name", ""),
+                    "title": m["title"],
+                    "artist": m["artist"],
+                    "album": m["album"],
+                    "duration_formatted": m["duration_formatted"],
+                    "format": q_info["format"],
+                    "is_lossless": q_info["is_lossless"],
+                    "bitrate_kbps": q_info["bitrate_kbps"],
+                    "sample_rate_hz": q_info["sample_rate_hz"],
+                    "bits_per_sample": q_info["bits_per_sample"],
+                    "file_size_human": q_info["file_size_human"],
+                    "short_quality": q_info["short_quality"],
+                    "quality_label": q_info["quality_label"],
+                    "has_art": v_has_art,
+                })
+
+            top = variants_out[0]
+            if len(variants_out) == 1:
+                quality_summary = top["short_quality"]
+            else:
+                quality_summary = f"{len(variants_out)} Qualities: " + "  |  ".join(v["short_quality"] for v in variants_out)
+
+            projected.append({
+                "group_key": grp["group_key"],
+                "variant_count": len(variants_out),
+                "quality_summary": quality_summary,
+                "variants": variants_out,
+                "file_path": top["file_path"],
+                "art_file_path": best_art_path or top["file_path"],
+                "art_artist": best_art_artist or top["artist"],
+                "art_album": best_art_album or best_album_display or top["album"],
+                "file_name": top["file_name"],
+                "title": top["title"],
+                "artist": top["artist"],
+                "album": best_album_display or top["album"],
+                "duration_formatted": top["duration_formatted"],
+                "format": top["format"],
+                "bitrate_kbps": top["bitrate_kbps"],
+                "has_art": any_has_art,
+            })
+
+        return {
+            "songs": projected,
+            "total": total_groups,
+            "total_files": total_raw,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def get_artists(self, q: str = "", offset: int = 0, limit: int = 50) -> Dict[str, Any]:
+        """Return grouped list of artists with track counts and 50-per-page pagination."""
+        songs = self.get_songs()
+        dir_art_cache: Dict[str, str] = {}
         artist_map: Dict[str, Dict[str, Any]] = {}
+        q_low = (q or "").strip().lower()
         for s in songs:
             art = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip()
             if not art:
                 art = "Unknown Artist"
+            if q_low and q_low not in art.lower():
+                continue
             if art not in artist_map:
                 artist_map[art] = {
                     "artist": art,
@@ -308,7 +657,7 @@ class LocalMusicManager:
                     "sample_path": s.get("file_path") or "",
                 }
             artist_map[art]["song_count"] += 1
-            if s.get("album"):
+            if s.get("album") and not is_unknown_value(s.get("album")):
                 artist_map[art]["albums"].add(s.get("album"))
             if not artist_map[art]["art_url"] and s.get("album_art_web_url"):
                 artist_map[art]["art_url"] = s.get("album_art_web_url")
@@ -327,16 +676,21 @@ class LocalMusicManager:
                 "has_art": data["has_art"],
                 "sample_path": data["sample_path"],
             })
-        return result
+        total = len(result)
+        paged = result[offset:offset + limit] if limit > 0 else result
+        return {"artists": paged, "total": total, "offset": offset, "limit": limit}
 
-    def get_albums(self) -> List[Dict[str, Any]]:
-        """Return grouped list of albums with artist and cover art."""
+    def get_albums(self, q: str = "", offset: int = 0, limit: int = 50) -> Dict[str, Any]:
+        """Return grouped list of albums with artist, cover art, and 50-per-page pagination."""
         songs = self.get_songs()
-        dir_art_cache: Dict[str, bool] = {}
+        dir_art_cache: Dict[str, str] = {}
         album_map: Dict[str, Dict[str, Any]] = {}
+        q_low = (q or "").strip().lower()
         for s in songs:
             alb = (s.get("album") or "Unknown Album").strip()
             art = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip()
+            if q_low and (q_low not in alb.lower() and q_low not in art.lower()):
+                continue
             key = f"{alb}___{art}".lower()
             if key not in album_map:
                 album_map[key] = {
@@ -359,37 +713,47 @@ class LocalMusicManager:
         result = []
         for _, data in sorted(album_map.items(), key=lambda x: x[1]["album"].lower()):
             result.append(data)
-        return result
+        total = len(result)
+        paged = result[offset:offset + limit] if limit > 0 else result
+        return {"albums": paged, "total": total, "offset": offset, "limit": limit}
 
     def get_incomplete_songs(self) -> List[Dict[str, Any]]:
         """Return songs with incomplete metadata or missing artwork."""
-        review = self.get_fingerprint_review()
-        return review.get("failed", [])
+        review = self.get_fingerprint_review(filter_mode="failed", offset=0, limit=50)
+        return review.get("items", [])
 
-    def get_fingerprint_review(self) -> Dict[str, Any]:
-        """Return categorized review data split into worked vs didn't work, plus detailed numbers."""
+    def get_fingerprint_review(
+        self,
+        filter_mode: str = "failed",
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Return categorized review data with strict missing-art detection and 50-per-page pagination."""
         all_songs = self.get_songs()
-        worked_list = []
-        failed_list = []
+        dir_art_cache: Dict[str, str] = {}
+        worked_list: List[Dict[str, Any]] = []
+        failed_list: List[Dict[str, Any]] = []
+        missing_art_list: List[Dict[str, Any]] = []
         missing_art_count = 0
         missing_tags_count = 0
 
         for s in all_songs:
             title = (s.get("title") or "").strip()
-            artist = (s.get("artist") or s.get("contributing_artists") or "").strip()
+            artist = (s.get("contributing_artists") or s.get("artist") or "").strip()
             album = (s.get("album") or "").strip()
-            has_art = bool(s.get("has_album_art") or s.get("album_art_web_url") or s.get("album_art_path"))
-            
+            has_art = self._song_has_art(s, dir_art_cache)
+            q_info = self._compute_quality_info(s)
+
             missing_fields = []
             stem = os.path.splitext(s.get("file_name", ""))[0].lower()
             if not title or title.lower() in ("unknown", "untitled", stem):
                 missing_fields.append("Title")
-            if not artist or artist.lower() in ("unknown", "unknown artist", "various"):
+            if is_unknown_value(artist):
                 missing_fields.append("Artist")
-            if not album or album.lower() in ("unknown", "unknown album"):
+            if is_unknown_value(album):
                 missing_fields.append("Album")
             if not has_art:
-                missing_fields.append("Artwork")
+                missing_fields.append("Album Art")
 
             if not has_art:
                 missing_art_count += 1
@@ -397,28 +761,53 @@ class LocalMusicManager:
                 missing_tags_count += 1
 
             vlc_status = (s.get("vlc_status") or "").strip()
-            vlc_fp = bool(s.get("vlc_fingerprinted", False))
-            
-            # Worked if VLC enriched it, or art/tags were resolved and complete
-            is_worked = (vlc_status == "VLC Enriched") or (vlc_fp and len(missing_fields) == 0) or bool(s.get("tags_saved", False))
+            # A song is ONLY complete/worked when ALL metadata AND Album Art are genuinely present!
+            is_complete = len(missing_fields) == 0
+
+            if is_complete:
+                status_text = vlc_status if vlc_status else "Complete (Tags & Album Art Verified)"
+            elif not has_art and len(missing_fields) == 1:
+                status_text = "Missing Album Art"
+            else:
+                status_text = vlc_status if (vlc_status and vlc_status != "VLC Enriched") else ("Missing: " + ", ".join(missing_fields))
 
             entry = {
                 "file_path": s.get("file_path", ""),
                 "file_name": s.get("file_name", ""),
                 "title": title or s.get("file_name", "Untitled"),
                 "artist": artist or "Unknown Artist",
-                "album": album or "",
-                "status": vlc_status if vlc_status else ("Complete" if len(missing_fields) == 0 else "Needs Fingerprinting"),
-                "worked": is_worked,
+                "album": album or "Unknown Album",
+                "quality": q_info["short_quality"],
+                "has_art": has_art,
+                "status": status_text,
+                "worked": is_complete,
                 "missing_fields_list": missing_fields,
             }
 
-            if is_worked:
+            if not has_art:
+                missing_art_list.append(entry)
+
+            if is_complete:
                 worked_list.append(entry)
-            elif len(missing_fields) > 0 or vlc_fp:
+            else:
                 failed_list.append(entry)
 
         unindexed = self.get_unindexed_files()
+
+        mode = (filter_mode or "failed").strip().lower()
+        if mode == "missing_art":
+            active_list = missing_art_list
+        elif mode == "worked":
+            active_list = worked_list
+        elif mode == "all":
+            active_list = failed_list + worked_list
+        else:
+            active_list = failed_list
+
+        total_filtered = len(active_list)
+        safe_limit = max(1, min(int(limit or 50), 50))
+        safe_offset = max(0, int(offset or 0))
+        paged_items = active_list[safe_offset:safe_offset + safe_limit]
 
         return {
             "total_songs": len(all_songs),
@@ -428,9 +817,14 @@ class LocalMusicManager:
             "total_missing_art": missing_art_count,
             "total_missing_tags": missing_tags_count,
             "total_unindexed": len(unindexed),
-            "worked": worked_list[:150],
-            "failed": failed_list[:150],
-            "incomplete": failed_list[:150],
+            "filter": mode,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "total_filtered": total_filtered,
+            "items": paged_items,
+            "worked": worked_list[:50],
+            "failed": failed_list[:50],
+            "incomplete": failed_list[:50],
         }
 
     def get_unindexed_files(self) -> List[Dict[str, Any]]:
@@ -610,17 +1004,172 @@ class LocalMusicManager:
 
     # ── Fingerprinting & Metadata Enrichment ──────────────────────────────────
 
-    def start_fingerprint_async(self) -> bool:
-        """Run LibVLC fingerprinting on incomplete songs in the background."""
+    # ── Unified All-in-One VLC Verification, Album Art & Tag Saving ──────────
+
+    def start_verify_and_art_async(self) -> bool:
+        """All-in-one worker: verifies tags via VLC + online lookup, fetches missing album art, and saves to files."""
         if self._is_scanning or self._is_fingerprinting:
             return False
         thread = threading.Thread(
-            target=self._run_fingerprint_worker,
+            target=self._run_verify_and_art_worker,
             daemon=True,
-            name="VLCFingerprintThread"
+            name="UnifiedVerifyAndArtThread",
         )
         thread.start()
         return True
+
+    def _run_verify_and_art_worker(self):
+        self._is_fingerprinting = True
+        self._fingerprint_progress = {
+            "status": "verifying_all",
+            "phase": "Preparing library check...",
+            "step_detail": "Scanning indexed songs for missing tags or missing album art...",
+            "progress_percent": 0,
+            "current_file": "",
+            "current_file_index": 0,
+            "total_files": 0,
+            "enriched_count": 0,
+            "tags_verified_count": 0,
+            "art_found_count": 0,
+            "tags_saved_count": 0,
+            "still_missing_art_count": 0,
+            "still_missing_tags_count": 0,
+        }
+        try:
+            cached_songs, _, _ = StorageManager.load_cached_library(
+                songs_filepath=str(self.songs_json_path),
+                unindexed_filepath=str(self.unindexed_json_path),
+            )
+            all_list = list(cached_songs.values())
+
+            # Step 0: Clean polluted art flags & identify every track needing tag verification or album art
+            targets: List[AudioMetadata] = []
+            for song in all_list:
+                has_emb = self._has_embedded_art_fast(song.file_path)
+                valid_path = self._is_valid_song_art_path(song.album_art_path or "", song.file_path, song.album)
+                if not has_emb and not valid_path:
+                    song.album_art_path = None
+                    song.has_album_art = False
+                else:
+                    song.has_album_art = True
+                MetadataExtractor.evaluate_completeness(song)
+                if song.has_incomplete_metadata or not song.has_album_art:
+                    targets.append(song)
+
+            total = len(targets)
+            self._fingerprint_progress["total_files"] = total
+            if total == 0:
+                StorageManager.update_songs_catalog(all_list, str(self.songs_json_path))
+                with self._songs_cache_lock:
+                    self._songs_cache_key = None
+                self._fingerprint_progress["status"] = "completed"
+                self._fingerprint_progress["phase"] = "All songs verified!"
+                self._fingerprint_progress["step_detail"] = "Every song already has complete tags and album artwork."
+                self._fingerprint_progress["progress_percent"] = 100
+                return
+
+            tags_verified = 0
+            art_found = 0
+            tags_saved = 0
+            still_no_art = 0
+            still_no_tags = 0
+
+            for idx, song in enumerate(targets, start=1):
+                fname = song.file_name
+                pct = int(((idx - 1) / max(1, total)) * 100)
+                self._fingerprint_progress["current_file"] = fname
+                self._fingerprint_progress["current_file_index"] = idx
+                self._fingerprint_progress["progress_percent"] = pct
+
+                had_tags_before = not song.is_missing_tags
+                had_art_before = bool(song.has_album_art)
+                song_changed = False
+
+                # Sub-step 1: VLC & Smart Online Metadata Verification
+                self._fingerprint_progress["phase"] = f"Song {idx} of {total} — Step 1/3: VLC & Tag Verification"
+                self._fingerprint_progress["step_detail"] = f"Checking audio stream & metadata tags for: {fname}"
+                try:
+                    if VLCMetadataEnricher.enrich(song):
+                        song_changed = True
+                except Exception:
+                    pass
+
+                MetadataExtractor.evaluate_completeness(song)
+                if not had_tags_before and not song.is_missing_tags:
+                    tags_verified += 1
+                    self._fingerprint_progress["tags_verified_count"] = tags_verified
+
+                # Sub-step 2: Album Art Discovery & Download
+                if not song.has_album_art and not self._has_embedded_art_fast(song.file_path):
+                    disp_label = f"{song.artist} - {song.title}" if not is_unknown_value(song.artist) else song.title
+                    self._fingerprint_progress["phase"] = f"Song {idx} of {total} — Step 2/3: Finding Album Art"
+                    self._fingerprint_progress["step_detail"] = f"Searching local folder & online cover databases for: {disp_label}"
+                    try:
+                        art_mgr = AlbumArtManager()
+                        if art_mgr.resolve_artwork(song, enable_online_download=True):
+                            song_changed = True
+                    except Exception:
+                        pass
+
+                has_real_art_now = bool(
+                    self._has_embedded_art_fast(song.file_path)
+                    or self._is_valid_song_art_path(song.album_art_path or "", song.file_path, song.album)
+                    or (song.album_art_web_url and (not is_unknown_value(song.artist) or not is_unknown_value(song.title)))
+                )
+                song.has_album_art = has_real_art_now
+                if not had_art_before and has_real_art_now:
+                    art_found += 1
+                    self._fingerprint_progress["art_found_count"] = art_found
+
+                # Sub-step 3: Embed & Save Tags + Artwork directly to file
+                if song_changed:
+                    self._fingerprint_progress["phase"] = f"Song {idx} of {total} — Step 3/3: Saving Tags & Cover Art"
+                    self._fingerprint_progress["step_detail"] = f"Writing updated metadata & artwork to disk: {fname}"
+                    try:
+                        res = AudioMetadataWriter.write_metadata(song)
+                        ok = res[0] if isinstance(res, tuple) else bool(res)
+                        if ok:
+                            tags_saved += 1
+                            self._fingerprint_progress["tags_saved_count"] = tags_saved
+                            # Clear embedded cache entry since file was modified
+                            self._embedded_art_presence_cache.clear()
+                    except Exception:
+                        pass
+                    self._fingerprint_progress["enriched_count"] = max(tags_verified, art_found, tags_saved)
+
+                MetadataExtractor.evaluate_completeness(song)
+                if not song.has_album_art:
+                    still_no_art += 1
+                if song.is_missing_tags:
+                    still_no_tags += 1
+                self._fingerprint_progress["still_missing_art_count"] = still_no_art
+                self._fingerprint_progress["still_missing_tags_count"] = still_no_tags
+                self._fingerprint_progress["progress_percent"] = int((idx / max(1, total)) * 100)
+
+            StorageManager.update_songs_catalog(all_list, str(self.songs_json_path))
+            with self._songs_cache_lock:
+                self._songs_cache_key = None
+            with self._art_cache_lock:
+                self._art_cache.clear()
+
+            self._fingerprint_progress["status"] = "completed"
+            self._fingerprint_progress["phase"] = "Verification & Album Art Complete!"
+            self._fingerprint_progress["step_detail"] = (
+                f"Checked {total} songs: {tags_verified} tags fixed, {art_found} covers found, "
+                f"{tags_saved} files saved ({still_no_art} still missing art)."
+            )
+            self._fingerprint_progress["progress_percent"] = 100
+        except Exception as e:
+            logger.error(f"Unified verify & art worker failed: {e}")
+            self._fingerprint_progress["status"] = f"error: {e}"
+            self._fingerprint_progress["phase"] = "Error during verification"
+            self._fingerprint_progress["step_detail"] = str(e)
+        finally:
+            self._is_fingerprinting = False
+
+    def start_fingerprint_async(self) -> bool:
+        """Redirect legacy fingerprint trigger to the unified VLC + Art + Save pipeline."""
+        return self.start_verify_and_art_async()
 
     def _run_fingerprint_worker(self):
         self._is_fingerprinting = True
@@ -952,9 +1501,10 @@ class LocalMusicManager:
         artist: str = "",
         album: str = "",
         target_size: int = 200,
+        allow_collection_fallback: bool = False,
     ) -> Optional[Tuple[str, bytes]]:
-        """Resolve local song/album artwork bytes (embedded, local cover file, cache, or web URL) and resize for Android 2.3."""
-        cache_key = f"{file_path}|{artist.lower().strip()}|{album.lower().strip()}|{target_size}"
+        """Resolve local song/album artwork bytes strictly belonging to this track (or collection) and resize for Android 2.3."""
+        cache_key = f"{file_path}|{artist.lower().strip()}|{album.lower().strip()}|{target_size}|{1 if allow_collection_fallback else 0}"
         with self._art_cache_lock:
             cached = self._art_cache.get(cache_key)
             if cached is not None:
@@ -970,23 +1520,23 @@ class LocalMusicManager:
                 if sp == file_path or (sp and os.path.normcase(os.path.abspath(sp)) == norm_target):
                     matched_song = s
                     break
-        if matched_song is None and (album or artist):
-            alb_l = album.strip().lower()
-            art_l = artist.strip().lower()
-            for s in all_songs:
-                s_alb = (s.get("album") or "Unknown Album").strip().lower()
-                s_art = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip().lower()
-                if alb_l and s_alb == alb_l and (not art_l or s_art == art_l):
-                    if self._song_has_art(s) or not matched_song:
-                        matched_song = s
+        elif allow_collection_fallback and (album or artist):
+            alb_l = "" if is_unknown_value(album) else album.strip().lower()
+            art_l = "" if is_unknown_value(artist) else artist.strip().lower()
+            if alb_l or art_l:
+                for s in all_songs:
+                    s_alb = (s.get("album") or "").strip().lower()
+                    s_art = (s.get("contributing_artists") or s.get("artist") or "").strip().lower()
+                    if alb_l and s_alb == alb_l and (not art_l or s_art == art_l):
                         if self._song_has_art(s):
+                            matched_song = s
                             break
-                elif not alb_l and art_l and art_l == s_art:
-                    if self._song_has_art(s) or not matched_song:
-                        matched_song = s
+                    elif not alb_l and art_l and s_art == art_l:
                         if self._song_has_art(s):
+                            matched_song = s
                             break
 
+        title = ""
         if matched_song:
             if not file_path:
                 file_path = matched_song.get("file_path") or ""
@@ -994,6 +1544,7 @@ class LocalMusicManager:
                 artist = matched_song.get("contributing_artists") or matched_song.get("artist") or ""
             if not album:
                 album = matched_song.get("album") or ""
+            title = matched_song.get("title") or ""
 
         raw_result: Optional[Tuple[str, bytes]] = None
 
@@ -1001,38 +1552,41 @@ class LocalMusicManager:
         if file_path:
             raw_result = self._extract_embedded_art(file_path)
 
-        # 2. Local cover image path from catalog / folder / VLC cache
+        # 2. Verified non-polluted local cover image path (per-song, dedicated album folder, or known VLC artist+album cache)
         if raw_result is None:
             candidate_paths = []
             if matched_song and matched_song.get("album_art_path"):
                 ap = str(matched_song["album_art_path"])
                 if ap.startswith("file:///"):
-                    ap = ap[8:].replace("/", os.sep)
-                candidate_paths.append(ap)
+                    ap = urllib.parse.unquote(ap[8:]).replace("/", os.sep)
+                if self._is_valid_song_art_path(ap, file_path, album):
+                    candidate_paths.append(ap)
             if file_path and INDEXER_AVAILABLE:
-                local_cov = AlbumArtManager.find_local_artwork(file_path)
+                local_cov = AlbumArtManager.find_local_artwork(file_path, album=album)
                 if local_cov:
                     candidate_paths.append(local_cov)
-            if INDEXER_AVAILABLE and artist and album:
+            if INDEXER_AVAILABLE and not is_unknown_value(artist) and not is_unknown_value(album):
                 vlc_cov = AlbumArtManager.find_vlc_cached_art(artist, album)
                 if vlc_cov:
                     candidate_paths.append(vlc_cov)
             for cp in candidate_paths:
-                if cp and os.path.isfile(cp):
+                if cp and os.path.isfile(cp) and not is_polluted_art_path(cp):
                     try:
                         with open(cp, "rb") as f:
                             img_data = f.read()
-                        if len(img_data) > 64:
+                        if len(img_data) >= 16:
                             raw_result = (self._guess_image_mime(img_data), img_data)
                             break
                     except Exception:
                         pass
 
-        # 3. Cached / stored online cover URL
+        # 3. Cached / stored online cover URL strictly matching this album or track
         if raw_result is None:
-            web_url = (matched_song.get("album_art_web_url") if matched_song else "") or ""
-            if not web_url and INDEXER_AVAILABLE and artist and not artist.lower().startswith("unknown"):
-                web_url = AlbumArtManager.get_cached_image_url(artist, album) or ""
+            web_url = ""
+            if matched_song and (not is_unknown_value(artist) or not is_unknown_value(title)):
+                web_url = (matched_song.get("album_art_web_url") or "").strip()
+            if not web_url and INDEXER_AVAILABLE:
+                web_url = AlbumArtManager.get_cached_image_url(artist, album, title) or ""
             if web_url and web_url.startswith(("http://", "https://")):
                 try:
                     import ssl
@@ -1042,7 +1596,7 @@ class LocalMusicManager:
                     req = urllib.request.Request(web_url, headers={"User-Agent": "Mozilla/5.0"})
                     with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
                         img_data = resp.read()
-                    if len(img_data) > 64:
+                    if len(img_data) > 1024:
                         raw_result = (self._guess_image_mime(img_data), img_data)
                 except Exception:
                     pass
@@ -1088,22 +1642,28 @@ class LocalMusicManager:
         for s in self.get_songs():
             sp = s.get("file_path") or ""
             if sp == file_path or (sp and os.path.normcase(os.path.abspath(sp)) == norm_target):
+                q_info = self._compute_quality_info(s)
                 return {
                     "file_path": sp,
                     "title": s.get("title") or s.get("file_name") or os.path.splitext(os.path.basename(sp))[0],
                     "artist": s.get("contributing_artists") or s.get("artist") or "Unknown Artist",
                     "album": s.get("album") or "",
                     "duration_formatted": s.get("duration_formatted") or "",
+                    "short_quality": q_info["short_quality"],
+                    "quality_label": q_info["quality_label"],
                     "has_art": self._song_has_art(s),
                 }
         if os.path.isfile(file_path):
+            q_info = self._compute_quality_info({"file_path": file_path})
             return {
                 "file_path": file_path,
                 "title": os.path.splitext(os.path.basename(file_path))[0],
                 "artist": "Unknown Artist",
                 "album": "",
                 "duration_formatted": "",
-                "has_art": False,
+                "short_quality": q_info["short_quality"],
+                "quality_label": q_info["quality_label"],
+                "has_art": self._has_embedded_art_fast(file_path),
             }
         return None
 
@@ -1154,27 +1714,56 @@ class LocalMusicManager:
         self.stop()
         return False
 
-    def play_collection(self, artist: str = "", album: str = "") -> bool:
-        """Play the first matching track and replace upcoming queue with the rest of the album/artist tracks."""
-        alb_l = album.strip().lower()
-        art_l = artist.strip().lower()
+    def play_collection(self, artist: str = "", album: str = "", quality_pref: str = "highest") -> bool:
+        """Play the first matching grouped track and queue the rest using the user's preferred audio quality."""
+        grouped = self.get_grouped_songs(
+            artist=artist,
+            album=album,
+            exact=True,
+            offset=0,
+            limit=5000,
+        ).get("songs", [])
+
+        # Load per-song quality rules from config.json if saved
+        song_rules: Dict[str, str] = {}
+        global_rule = (quality_pref or "highest").strip().lower()
+        config_path = Path(__file__).resolve().parent.parent / "config.json"
+        if config_path.exists():
+            try:
+                cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                if global_rule in ("", "ask"):
+                    saved_g = str(cfg.get("local_quality_global") or "").strip().lower()
+                    if saved_g in ("highest", "lowest"):
+                        global_rule = saved_g
+                raw_rules = cfg.get("local_quality_songs")
+                if isinstance(raw_rules, str) and raw_rules.strip():
+                    raw_rules = json.loads(raw_rules)
+                if isinstance(raw_rules, dict):
+                    song_rules = {str(k): str(v).lower() for k, v in raw_rules.items()}
+            except Exception:
+                pass
+        if global_rule not in ("highest", "lowest"):
+            global_rule = "highest"
+
         matched: List[Dict[str, Any]] = []
-        for s in self.get_songs():
-            s_alb = (s.get("album") or "Unknown Album").strip().lower()
-            s_art = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip().lower()
-            if alb_l and s_alb != alb_l:
+        for g in grouped:
+            variants = g.get("variants") or []
+            if not variants:
                 continue
-            if art_l and art_l != s_art and art_l not in s_art:
-                continue
-            sp = s.get("file_path") or ""
+            g_key = g.get("group_key") or ""
+            rule = song_rules.get(g_key, global_rule)
+            chosen = variants[-1] if rule == "lowest" else variants[0]
+            sp = chosen.get("file_path") or ""
             if sp and os.path.isfile(sp):
                 matched.append({
                     "file_path": sp,
-                    "title": s.get("title") or s.get("file_name") or os.path.splitext(os.path.basename(sp))[0],
-                    "artist": s.get("contributing_artists") or s.get("artist") or "Unknown Artist",
-                    "album": s.get("album") or "",
-                    "duration_formatted": s.get("duration_formatted") or "",
-                    "has_art": self._song_has_art(s),
+                    "title": chosen.get("title") or g.get("title") or os.path.splitext(os.path.basename(sp))[0],
+                    "artist": chosen.get("artist") or g.get("artist") or "Unknown Artist",
+                    "album": chosen.get("album") or g.get("album") or "",
+                    "duration_formatted": chosen.get("duration_formatted") or "",
+                    "short_quality": chosen.get("short_quality") or "",
+                    "quality_label": chosen.get("quality_label") or "",
+                    "has_art": bool(chosen.get("has_art") or g.get("has_art")),
                 })
         if not matched:
             return False

@@ -10,19 +10,28 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.AsyncTask;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -112,19 +121,24 @@ public class MainActivity extends Activity {
     private Button btnLocalFilterAll;
     private Button btnLocalFilterWorked;
     private Button btnLocalFilterFailed;
-    private int currentReviewFilter = 0;
+    private Button btnLocalFilterMissingArt;
+    private int currentReviewFilter = 2; // Default to Needs Fix (missing tags or missing art)
+    private int currentReviewOffset = 0;
+    private int currentReviewUnindexedOffset = 0;
     private JSONArray cachedReviewWorked = null;
     private JSONArray cachedReviewFailed = null;
     private int currentReviewTab = 0;
-    private Button btnLocalFpVlc;
-    private Button btnLocalFpArt;
-    private Button btnLocalFpWrite;
+    private Button btnLocalFpVerifyAll;
+    private LinearLayout localFpLiveCard;
+    private TextView localFpPhase;
+    private TextView localFpCounters;
     private ProgressBar localFpProgressBar;
     private TextView localFpStatus;
     private LinearLayout localFpItemsContainer;
     private Button btnLocalFpDone;
 
     private EditText localSearchInput;
+    private Button btnLocalSearch;
     private Button btnLocalSearchClear;
     private Button btnLocalRescan;
     private Button btnLocalFoldersManage;
@@ -136,12 +150,16 @@ public class MainActivity extends Activity {
     private Button btnLocalSubUnindexed;
     private LinearLayout localLibraryItemsContainer;
     private int currentLocalSubTab = 0;
+    private String currentLocalCommittedQuery = "";
     private String currentLocalFilterArtist = null;
     private String currentLocalFilterAlbum = null;
     private String currentLocalFilterAlbumArtist = null;
     private static final int LOCAL_SONGS_LIMIT = 50;
     private int currentLocalSongsOffset = 0;
     private int currentLocalSongsTotal = 0;
+    private int currentLocalArtistsOffset = 0;
+    private int currentLocalAlbumsOffset = 0;
+    private int currentLocalUnindexedOffset = 0;
     private String currentLocalNpPath = "";
     private String lastLocalNpArtUrl = "";
     private int localArtLoadGeneration = 0;
@@ -157,6 +175,12 @@ public class MainActivity extends Activity {
     private Button btnLocalNpNext;
     private Button btnLocalNpStop;
     private boolean isLocalPlaying = false;
+
+    // Settings quality & stats buttons
+    private Button btnRefreshStats;
+    private Button btnLocalQualityDefault;
+    private TextView localQualitySongsSummary;
+    private Button btnLocalQualityManageSongs;
 
     // Music Sub-tabs
     private FrameLayout musicNowPlayingContainer;
@@ -183,8 +207,10 @@ public class MainActivity extends Activity {
     private String lastNpTitle = "";
     private String lastNpArtist = "";
     private boolean lastIsAd = false;
+    private boolean hasInitialNpLoaded = false;
     private String currentContextUri = "";
     private TextView npContext;
+    private TextView npAdLabel;
     private boolean isLiked = false;
     private Button[] musicSubTabButtons;
 
@@ -457,6 +483,266 @@ public class MainActivity extends Activity {
         });
     }
 
+    // =========================================================================
+    // UNIVERSAL INLINE BUTTON LOADING SPINNERS & NO-ART PLACEHOLDER (API 10)
+    // =========================================================================
+
+    private static class ButtonSpinnerDrawable extends Drawable {
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF oval = new RectF();
+        private final int sizePx;
+        private float angle = 0f;
+
+        ButtonSpinnerDrawable(int sizePx, int accentColor) {
+            this.sizePx = sizePx;
+            float stroke = Math.max(2f, sizePx * 0.16f);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(stroke);
+            ringPaint.setColor(0x44FFFFFF);
+
+            arcPaint.setStyle(Paint.Style.STROKE);
+            arcPaint.setStrokeWidth(stroke);
+            arcPaint.setStrokeCap(Paint.Cap.ROUND);
+            arcPaint.setColor(accentColor);
+        }
+
+        void stepAngle() {
+            angle = (angle + 28f) % 360f;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return sizePx;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return sizePx;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float pad = Math.max(2f, sizePx * 0.18f);
+            oval.set(b.left + pad, b.top + pad, b.right - pad, b.bottom - pad);
+            canvas.drawOval(oval, ringPaint);
+            canvas.drawArc(oval, angle, 250f, false, arcPaint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            ringPaint.setAlpha(alpha / 3);
+            arcPaint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter cf) {
+            ringPaint.setColorFilter(cf);
+            arcPaint.setColorFilter(cf);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private static class NoArtPlaceholderDrawable extends Drawable {
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final boolean compact;
+
+        NoArtPlaceholderDrawable(boolean compact) {
+            this.compact = compact;
+            bgPaint.setStyle(Paint.Style.FILL);
+            bgPaint.setColor(0xFF161F33);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(2f);
+            borderPaint.setColor(0xFF2D3A56);
+            textPaint.setColor(0xFF8892B0);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.drawRect(b, bgPaint);
+            canvas.drawRect(b.left + 1, b.top + 1, b.right - 1, b.bottom - 1, borderPaint);
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            if (compact || b.width() < 55) {
+                textPaint.setTextSize(Math.max(9f, b.height() * 0.34f));
+                canvas.drawText("♪", cx, cy + textPaint.getTextSize() * 0.35f, textPaint);
+            } else {
+                textPaint.setTextSize(Math.max(18f, b.height() * 0.28f));
+                canvas.drawText("♪", cx, cy - 4f, textPaint);
+                textPaint.setTextSize(Math.max(9f, b.height() * 0.13f));
+                canvas.drawText("NO ART", cx, cy + b.height() * 0.26f, textPaint);
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter cf) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    private final java.util.LinkedHashMap<Button, Integer> activeButtonSpinnerCounts = new java.util.LinkedHashMap<Button, Integer>();
+    private final java.util.LinkedHashMap<Button, ButtonSpinnerDrawable> activeButtonSpinners = new java.util.LinkedHashMap<Button, ButtonSpinnerDrawable>();
+    private final java.util.LinkedHashMap<Integer, Button> loadingIdToButton = new java.util.LinkedHashMap<Integer, Button>();
+    private boolean isButtonSpinnerLoopRunning = false;
+    private Button lastTouchedButton = null;
+    private long lastTouchedButtonElapsedMs = 0L;
+
+    private final Runnable buttonSpinnerLoop = new Runnable() {
+        @Override
+        public void run() {
+            if (activeButtonSpinners.isEmpty()) {
+                isButtonSpinnerLoopRunning = false;
+                return;
+            }
+            java.util.Iterator<java.util.Map.Entry<Button, ButtonSpinnerDrawable>> it = activeButtonSpinners.entrySet().iterator();
+            while (it.hasNext()) {
+                java.util.Map.Entry<Button, ButtonSpinnerDrawable> entry = it.next();
+                Button btn = entry.getKey();
+                ButtonSpinnerDrawable d = entry.getValue();
+                if (btn == null || d == null || btn.getWindowToken() == null) {
+                    if (btn != null) {
+                        btn.setCompoundDrawables(null, null, null, null);
+                        activeButtonSpinnerCounts.remove(btn);
+                    }
+                    it.remove();
+                    continue;
+                }
+                d.stepAngle();
+                d.invalidateSelf();
+                btn.invalidate();
+            }
+            if (!activeButtonSpinners.isEmpty()) {
+                handler.postDelayed(this, 45);
+            } else {
+                isButtonSpinnerLoopRunning = false;
+            }
+        }
+    };
+
+    private int dpToPx(int dp) {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.max(1, (int) Math.round(dp * density));
+    }
+
+    private Button resolveRecentTappedButton() {
+        if (lastTouchedButton != null && (SystemClock.elapsedRealtime() - lastTouchedButtonElapsedMs) < 1200L) {
+            return lastTouchedButton;
+        }
+        return null;
+    }
+
+    private void startButtonSpinner(final Button btn) {
+        if (btn == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Integer prev = activeButtonSpinnerCounts.get(btn);
+                int nextCount = (prev != null ? prev.intValue() : 0) + 1;
+                activeButtonSpinnerCounts.put(btn, Integer.valueOf(nextCount));
+                if (!activeButtonSpinners.containsKey(btn)) {
+                    int sizePx = dpToPx(14);
+                    int color = (btn.getId() == R.id.btn_play_pause || btn.getId() == R.id.btn_shutdown || btn.getId() == R.id.btn_restart)
+                        ? 0xFFFFFFFF : 0xFF00d4ff;
+                    ButtonSpinnerDrawable d = new ButtonSpinnerDrawable(sizePx, color);
+                    d.setBounds(0, 0, sizePx, sizePx);
+                    activeButtonSpinners.put(btn, d);
+                    btn.setCompoundDrawablePadding(dpToPx(6));
+                    btn.setCompoundDrawables(d, null, null, null);
+                }
+                if (!isButtonSpinnerLoopRunning) {
+                    isButtonSpinnerLoopRunning = true;
+                    handler.post(buttonSpinnerLoop);
+                }
+            }
+        });
+    }
+
+    private void stopButtonSpinner(final Button btn) {
+        if (btn == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Integer prev = activeButtonSpinnerCounts.get(btn);
+                int nextCount = (prev != null ? prev.intValue() : 0) - 1;
+                if (nextCount <= 0) {
+                    activeButtonSpinnerCounts.remove(btn);
+                    activeButtonSpinners.remove(btn);
+                    btn.setCompoundDrawables(null, null, null, null);
+                    btn.invalidate();
+                } else {
+                    activeButtonSpinnerCounts.put(btn, Integer.valueOf(nextCount));
+                }
+            }
+        });
+    }
+
+    private void pulseButtonSpinnerBriefly(final Button btn, int durationMs) {
+        if (btn == null) return;
+        startButtonSpinner(btn);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                stopButtonSpinner(btn);
+            }
+        }, Math.max(180, durationMs));
+    }
+
+    private static Button findTouchedButton(View root, float rawX, float rawY) {
+        if (root == null || root.getVisibility() != View.VISIBLE) return null;
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                Button found = findTouchedButton(vg.getChildAt(i), rawX, rawY);
+                if (found != null) return found;
+            }
+        }
+        if (root instanceof Button) {
+            int[] loc = new int[2];
+            root.getLocationOnScreen(loc);
+            if (rawX >= loc[0] && rawX <= loc[0] + root.getWidth() &&
+                rawY >= loc[1] && rawY <= loc[1] + root.getHeight()) {
+                return (Button) root;
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev != null) {
+            int action = ev.getAction();
+            if (action == MotionEvent.ACTION_DOWN) {
+                View content = getWindow() != null ? getWindow().getDecorView() : null;
+                Button hit = findTouchedButton(content, ev.getRawX(), ev.getRawY());
+                if (hit != null && hit.isEnabled()) {
+                    lastTouchedButton = hit;
+                    lastTouchedButtonElapsedMs = SystemClock.elapsedRealtime();
+                } else {
+                    lastTouchedButton = null;
+                }
+            } else if (action == MotionEvent.ACTION_UP) {
+                if (lastTouchedButton != null && lastTouchedButton.isEnabled()) {
+                    View content = getWindow() != null ? getWindow().getDecorView() : null;
+                    Button hit = findTouchedButton(content, ev.getRawX(), ev.getRawY());
+                    if (hit == lastTouchedButton) {
+                        pulseButtonSpinnerBriefly(hit, 260);
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     private void styleDynamicButton(Button b) {
         if (b == null) return;
         String currentTheme = prefs != null ? prefs.getString("theme", "dark") : "dark";
@@ -590,6 +876,11 @@ public class MainActivity extends Activity {
 
     private int startLoadingInternal(final String text, final boolean insertAtBottom, final boolean cancelInFlightPoll) {
         final int id = nextLoadingId++;
+        final Button triggerBtn = resolveRecentTappedButton();
+        if (triggerBtn != null) {
+            loadingIdToButton.put(Integer.valueOf(id), triggerBtn);
+            startButtonSpinner(triggerBtn);
+        }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -631,6 +922,10 @@ public class MainActivity extends Activity {
 
     private void stopLoading(final int id) {
         if (id <= 0) return;
+        final Button mappedBtn = loadingIdToButton.remove(Integer.valueOf(id));
+        if (mappedBtn != null) {
+            stopButtonSpinner(mappedBtn);
+        }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -642,7 +937,7 @@ public class MainActivity extends Activity {
                 }
                 if (activeLoadings.isEmpty()) {
                     if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
-                    resumeSpotifyPollingIfIdle(2000);
+                    resumeSpotifyPollingIfIdle(1200);
                 } else {
                     LoadingEntry top = activeLoadings.get(activeLoadings.size() - 1);
                     if (loadingText != null) loadingText.setText(top.text);
@@ -652,13 +947,15 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void fetchSongInfoNow() {
-        if (api == null) return;
-        final int loadId = startLoading("Loading song info...", true);
+    private void fetchSongInfoNow(final Button triggerBtn) {
+        if (api == null) {
+            if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+            return;
+        }
         api.getTimed("/api/spotify/now_playing?force=true", new ApiClient.TimedCallback() {
             @Override
             public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
-                stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 onConnectionSuccess();
                 try {
                     JSONObject json = new JSONObject(response);
@@ -667,13 +964,17 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error, ApiClient.RequestMetrics metrics) {
-                stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 onConnectionFailure();
             }
         });
     }
 
-    // Polling Runnables
+    private void fetchSongInfoNow() {
+        fetchSongInfoNow(null);
+    }
+
+    // Polling Runnables (auto-updates ONLY when viewing Now Playing or active Lyrics)
     private boolean isSpotifyPolling = false;
     private Runnable pollSpotify = new Runnable() {
         @Override
@@ -684,51 +985,30 @@ public class MainActivity extends Activity {
             }
             if (isSpotifyPolling) {
                 if (lastPollDispatchElapsedMs > 0L && (SystemClock.elapsedRealtime() - lastPollDispatchElapsedMs) > 12000L) {
-                    // Recover automatically if an HTTP callback was lost or timed out silently
                     isSpotifyPolling = false;
                     spotifyPollGeneration++;
                     if (currentPollFallback != null) {
                         handler.removeCallbacks(currentPollFallback);
                         currentPollFallback = null;
                     }
-                    if (currentPollLoadingId != -1) {
-                        int oldId = currentPollLoadingId;
-                        currentPollLoadingId = -1;
-                        stopLoading(oldId);
-                    }
                 } else {
                     handler.postDelayed(this, 1000);
                     return;
                 }
             }
-            if (screenMain.getVisibility() == View.VISIBLE && tabMusic.getVisibility() == View.VISIBLE && api != null) {
+            final boolean onNowPlaying = (musicNowPlayingContainer != null && musicNowPlayingContainer.getVisibility() == View.VISIBLE) ||
+                                         (musicNowPlaying != null && musicNowPlaying.getVisibility() == View.VISIBLE);
+            final boolean onLyrics = (musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE);
+
+            if (screenMain != null && screenMain.getVisibility() == View.VISIBLE &&
+                tabMusic != null && tabMusic.getVisibility() == View.VISIBLE &&
+                (onNowPlaying || onLyrics) && api != null) {
                 isSpotifyPolling = true;
                 lastPollDispatchElapsedMs = SystemClock.elapsedRealtime();
                 final int myPollGen = ++spotifyPollGeneration;
-                
-                // Show connecting status quietly
-                updateConnectionStatus(STATUS_CONNECTING);
-                
-                // Only show the "Loading song info..." popup during background polling if:
-                // 1) We are on Now Playing AND within a few seconds of the start or end of the song, OR
-                // 2) We are on the Lyrics page and the song is near the start/end (changing song).
-                final boolean onNowPlaying = (musicNowPlayingContainer != null && musicNowPlayingContainer.getVisibility() == View.VISIBLE) ||
-                                             (musicNowPlaying != null && musicNowPlaying.getVisibility() == View.VISIBLE);
-                final boolean onLyrics = (musicLyrics != null && musicLyrics.getVisibility() == View.VISIBLE);
-                final boolean nearStartOrEnd = (currentLengthS <= 0) || (currentPositionS <= 5) || ((currentLengthS - currentPositionS) <= 5);
-                final boolean allowPollPopup = (onNowPlaying || onLyrics) && nearStartOrEnd;
 
-                final Runnable loadingFallback = new Runnable() {
-                    @Override
-                    public void run() {
-                        if (allowPollPopup && isSpotifyPolling && myPollGen == spotifyPollGeneration && currentPollLoadingId == -1) {
-                            currentPollLoadingId = startBackgroundLoading("Loading song info...");
-                        }
-                    }
-                };
-                currentPollFallback = loadingFallback;
-                if (allowPollPopup) {
-                    handler.postDelayed(loadingFallback, 2000);
+                if (!hasInitialNpLoaded && onNowPlaying) {
+                    showNpLoading("Loading Now Playing...");
                 }
 
                 api.getTimed("/api/spotify/now_playing", new ApiClient.TimedCallback() {
@@ -736,14 +1016,8 @@ public class MainActivity extends Activity {
                     public void onSuccess(String response, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
                         isSpotifyPolling = false;
-                        handler.removeCallbacks(loadingFallback);
-                        if (currentPollFallback == loadingFallback) currentPollFallback = null;
-                        if (currentPollLoadingId != -1) {
-                            int oldId = currentPollLoadingId;
-                            currentPollLoadingId = -1;
-                            stopLoading(oldId);
-                        }
-                        onConnectionSuccess(); // This resets the status to connected
+                        hasInitialNpLoaded = true;
+                        onConnectionSuccess();
                         try {
                             JSONObject json = new JSONObject(response);
                             updateNowPlayingFromJson(json, metrics);
@@ -755,36 +1029,33 @@ public class MainActivity extends Activity {
                     public void onError(String error, ApiClient.RequestMetrics metrics) {
                         if (myPollGen != spotifyPollGeneration) return;
                         isSpotifyPolling = false;
-                        handler.removeCallbacks(loadingFallback);
-                        if (currentPollFallback == loadingFallback) currentPollFallback = null;
-                        if (currentPollLoadingId != -1) {
-                            int oldId = currentPollLoadingId;
-                            currentPollLoadingId = -1;
-                            stopLoading(oldId);
-                        }
                         hideNpLoading();
-                        onConnectionFailure(); // Sets status to offline
+                        onConnectionFailure();
                         handler.removeCallbacks(pollSpotify);
                         handler.postDelayed(pollSpotify, 2000);
                     }
                 });
-                
-                api.get("/api/volume/current", new ApiClient.Callback() {
-                    @Override
-                    public void onSuccess(String response) {
-                        if (myPollGen != spotifyPollGeneration) return;
-                        try {
-                            JSONObject json = new JSONObject(response);
-                            int v = json.getInt("volume");
-                            volLabel.setText(v + "%");
-                            if (seekBarVolume != null && !isTrackingVolume) {
-                                seekBarVolume.setProgress(v);
-                            }
-                        } catch (Exception e) {}
-                    }
-                    @Override
-                    public void onError(String error) {}
-                });
+
+                if (onNowPlaying) {
+                    api.get("/api/volume/current", new ApiClient.Callback() {
+                        @Override
+                        public void onSuccess(String response) {
+                            if (myPollGen != spotifyPollGeneration) return;
+                            try {
+                                JSONObject json = new JSONObject(response);
+                                int v = json.getInt("volume");
+                                if (v >= 0) {
+                                    volLabel.setText(v + "%");
+                                    if (seekBarVolume != null && !isTrackingVolume) {
+                                        seekBarVolume.setProgress(v);
+                                    }
+                                }
+                            } catch (Exception e) {}
+                        }
+                        @Override
+                        public void onError(String error) {}
+                    });
+                }
             } else {
                 handler.postDelayed(this, 2000);
             }
@@ -838,15 +1109,19 @@ public class MainActivity extends Activity {
             String title = json.optString("title", "Not Playing");
             String artist = json.optString("artist", "");
             String album = json.optString("album", "");
+            String uriPeek = json.optString("uri", "");
             boolean newIsPlaying = json.optBoolean("playing", false);
             boolean isAd = json.optBoolean("is_ad", false) ||
+                           uriPeek.startsWith("spotify:ad:") ||
                            "Advertisement".equalsIgnoreCase(title) ||
                            "Advertisement".equalsIgnoreCase(artist);
+            hasInitialNpLoaded = true;
             
             // Check for Spotify CLI crash / connection failure
             if (title.toLowerCase().contains("failed to connect") || title.toLowerCase().contains("client connection failed")) {
                 if (npTitle != null) npTitle.setText("Spotify Connection Failed");
                 if (npArtist != null) npArtist.setText("Tap here or use reinstall dialog");
+                if (npAdLabel != null) npAdLabel.setVisibility(View.GONE);
                 showSpotifyReinstallDialog();
                 return;
             }
@@ -854,15 +1129,53 @@ public class MainActivity extends Activity {
             boolean wasPlaying = isNpPlaying;
             isNpPlaying = newIsPlaying;
 
-            if (npTitle != null) npTitle.setText(title);
-            if (npArtist != null) npArtist.setText(isAd ? "Advertisement" : artist);
-            if (npAlbum != null) npAlbum.setText(album);
-
             if (isAd) {
+                // Show ad description in title, Windows/CLI artist in artist, and move "Advertisement" to album
+                // (or below album into npAdLabel if the advertisement itself has an album name)
+                String adTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Advertisement";
+                String adArtist = artist != null ? artist.trim() : "";
+                if ("Advertisement".equalsIgnoreCase(adArtist)) adArtist = "";
+                String adAlbum = album != null ? album.trim() : "";
+                if ("Advertisement".equalsIgnoreCase(adAlbum)) adAlbum = "";
+
+                if (npTitle != null) npTitle.setText(adTitle);
+                if (npArtist != null) {
+                    npArtist.setText(adArtist);
+                    npArtist.setVisibility(adArtist.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+                if (adAlbum.isEmpty()) {
+                    if (npAlbum != null) {
+                        npAlbum.setText("Advertisement");
+                        npAlbum.setTextColor(0xFFFFA726);
+                        npAlbum.setVisibility(View.VISIBLE);
+                    }
+                    if (npAdLabel != null) npAdLabel.setVisibility(View.GONE);
+                } else {
+                    if (npAlbum != null) {
+                        npAlbum.setText(adAlbum);
+                        npAlbum.setTextColor(0xFF8892b0);
+                        npAlbum.setVisibility(View.VISIBLE);
+                    }
+                    if (npAdLabel != null) {
+                        npAdLabel.setText("Advertisement");
+                        npAdLabel.setVisibility(View.VISIBLE);
+                    }
+                }
                 if (npArtwork != null) {
-                    npArtwork.setColorFilter(android.graphics.Color.argb(150, 255, 255, 0), android.graphics.PorterDuff.Mode.SRC_ATOP);
+                    npArtwork.clearColorFilter();
                 }
             } else {
+                if (npTitle != null) npTitle.setText(title);
+                if (npArtist != null) {
+                    npArtist.setText(artist);
+                    npArtist.setVisibility(View.VISIBLE);
+                }
+                if (npAlbum != null) {
+                    npAlbum.setText(album);
+                    npAlbum.setTextColor(0xFF8892b0);
+                    npAlbum.setVisibility(View.VISIBLE);
+                }
+                if (npAdLabel != null) npAdLabel.setVisibility(View.GONE);
                 if (npArtwork != null) {
                     npArtwork.clearColorFilter();
                 }
@@ -1010,9 +1323,10 @@ public class MainActivity extends Activity {
             lastNpArtist = artist;
             lastIsAd = isAd;
 
-            if (trackChanged || uriPopulatedLate || (!currentNpUri.isEmpty() && !currentNpUri.equals(lastArtUri))) {
-                if (prefs.getBoolean("show_album_art", true)) {
-                    loadAlbumArt(currentNpUri);
+            String artKey = buildNowPlayingArtKey(currentNpUri, title, artist, isAd);
+            if (trackChanged || uriPopulatedLate || !artKey.equals(lastArtUri)) {
+                if (prefs.getBoolean("show_album_art", true) && !"Not Playing".equals(title) && !"Refreshing...".equals(title)) {
+                    loadAlbumArt(currentNpUri, artKey);
                 }
                 if (!currentNpUri.isEmpty() && !isAd && (trackChanged || uriPopulatedLate)) {
                     checkIfLiked(currentNpUri);
@@ -1331,47 +1645,55 @@ public class MainActivity extends Activity {
 
 
     private boolean isSysStatsPolling = false;
+    private void refreshSystemStats(final Button triggerBtn) {
+        if (isSysStatsPolling || api == null) {
+            if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+            return;
+        }
+        isSysStatsPolling = true;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        api.get("/api/system/stats", new ApiClient.Callback() {
+            @Override
+            public void onSuccess(String response) {
+                isSysStatsPolling = false;
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+                onConnectionSuccess();
+                try {
+                    JSONObject json = new JSONObject(response);
+                    int cpu = json.optInt("cpu", 0);
+                    int ram = json.optInt("ram", 0);
+                    int disk = json.optInt("disk", 0);
+                    int gpu = json.optInt("gpu", 0);
+                    String lastUpdated = json.optString("last_updated", "--");
+
+                    if (cpuText != null) cpuText.setText("CPU: " + cpu + "%");
+                    if (cpuBar != null) cpuBar.setProgress(cpu);
+                    if (ramText != null) ramText.setText("RAM: " + ram + "%");
+                    if (ramBar != null) ramBar.setProgress(ram);
+                    if (diskText != null) diskText.setText("Disk RW: " + disk + "%");
+                    if (diskBar != null) diskBar.setProgress(disk);
+                    if (gpuText != null) gpuText.setText("GPU: " + gpu + "%");
+                    if (gpuBar != null) gpuBar.setProgress(gpu);
+                    if (lastUpdatedText != null) lastUpdatedText.setText("Last Updated: " + lastUpdated);
+                } catch (Exception e) {}
+            }
+            @Override
+            public void onError(String error) {
+                isSysStatsPolling = false;
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+                onConnectionFailure();
+            }
+        });
+    }
+
     private Runnable pollSystemStats = new Runnable() {
         @Override
         public void run() {
-            if (isSysStatsPolling) {
-                handler.postDelayed(this, 1000);
-                return;
+            // Only load once on demand (no continuous background auto-polling outside Now Playing)
+            if (screenMain != null && screenMain.getVisibility() == View.VISIBLE &&
+                tabSettings != null && tabSettings.getVisibility() == View.VISIBLE) {
+                refreshSystemStats(null);
             }
-            if (screenMain.getVisibility() == View.VISIBLE && tabSettings.getVisibility() == View.VISIBLE) {
-                isSysStatsPolling = true;
-                api.get("/api/system/stats", new ApiClient.Callback() {
-                    @Override
-                    public void onSuccess(String response) {
-                        isSysStatsPolling = false;
-                        onConnectionSuccess();
-                        try {
-                            JSONObject json = new JSONObject(response);
-                            int cpu = json.optInt("cpu", 0);
-                            int ram = json.optInt("ram", 0);
-                            int disk = json.optInt("disk", 0);
-                            int gpu = json.optInt("gpu", 0);
-                            String lastUpdated = json.optString("last_updated", "--");
-                            
-                            if (cpuText != null) cpuText.setText("CPU: " + cpu + "%");
-                            if (cpuBar != null) cpuBar.setProgress(cpu);
-                            if (ramText != null) ramText.setText("RAM: " + ram + "%");
-                            if (ramBar != null) ramBar.setProgress(ram);
-                            if (diskText != null) diskText.setText("Disk RW: " + disk + "%");
-                            if (diskBar != null) diskBar.setProgress(disk);
-                            if (gpuText != null) gpuText.setText("GPU: " + gpu + "%");
-                            if (gpuBar != null) gpuBar.setProgress(gpu);
-                            if (lastUpdatedText != null) lastUpdatedText.setText("Last Updated: " + lastUpdated);
-                        } catch (Exception e) {}
-                    }
-                    @Override
-                    public void onError(String error) {
-                        isSysStatsPolling = false;
-                        onConnectionFailure();
-                    }
-                });
-            }
-            handler.postDelayed(this, 3000);
         }
     };
 
@@ -1797,7 +2119,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(View v) {
                         if (currentBrowsedPath != null && !currentBrowsedPath.isEmpty()) {
-                            addConfiguredFolder(currentBrowsedPath);
+                            addConfiguredFolder(currentBrowsedPath, (Button) v);
                         } else {
                             showToast("Select a valid folder first", false);
                         }
@@ -1809,7 +2131,7 @@ public class MainActivity extends Activity {
                 btnLocalFoldersDone.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        startLocalScanAndShowProgress();
+                        startLocalScanAndShowProgress((Button) v);
                     }
                 });
             }
@@ -1840,55 +2162,52 @@ public class MainActivity extends Activity {
             btnLocalFilterAll = (Button) findViewById(R.id.btn_local_filter_all);
             btnLocalFilterWorked = (Button) findViewById(R.id.btn_local_filter_worked);
             btnLocalFilterFailed = (Button) findViewById(R.id.btn_local_filter_failed);
+            btnLocalFilterMissingArt = (Button) findViewById(R.id.btn_local_filter_missing_art);
 
-            if (btnLocalFilterAll != null) {
-                btnLocalFilterAll.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchReviewFilter(0); }
+            if (btnLocalFilterFailed != null) {
+                btnLocalFilterFailed.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { switchReviewFilter(2, (Button) v); }
+                });
+            }
+            if (btnLocalFilterMissingArt != null) {
+                btnLocalFilterMissingArt.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { switchReviewFilter(3, (Button) v); }
                 });
             }
             if (btnLocalFilterWorked != null) {
                 btnLocalFilterWorked.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchReviewFilter(1); }
+                    @Override public void onClick(View v) { switchReviewFilter(1, (Button) v); }
                 });
             }
-            if (btnLocalFilterFailed != null) {
-                btnLocalFilterFailed.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchReviewFilter(2); }
+            if (btnLocalFilterAll != null) {
+                btnLocalFilterAll.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { switchReviewFilter(0, (Button) v); }
                 });
             }
 
             if (btnLocalReviewIncomplete != null) {
                 btnLocalReviewIncomplete.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchReviewTab(0); }
+                    @Override public void onClick(View v) { switchReviewTab(0, (Button) v); }
                 });
             }
             if (btnLocalReviewUnindexed != null) {
                 btnLocalReviewUnindexed.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchReviewTab(1); }
+                    @Override public void onClick(View v) { switchReviewTab(1, (Button) v); }
                 });
             }
 
-            btnLocalFpVlc = (Button) findViewById(R.id.btn_local_fp_vlc);
-            btnLocalFpArt = (Button) findViewById(R.id.btn_local_fp_art);
-            btnLocalFpWrite = (Button) findViewById(R.id.btn_local_fp_write);
+            btnLocalFpVerifyAll = (Button) findViewById(R.id.btn_local_fp_verify_all);
+            localFpLiveCard = (LinearLayout) findViewById(R.id.local_fp_live_card);
+            localFpPhase = (TextView) findViewById(R.id.local_fp_phase);
+            localFpCounters = (TextView) findViewById(R.id.local_fp_counters);
             localFpProgressBar = (ProgressBar) findViewById(R.id.local_fp_progress_bar);
             localFpStatus = (TextView) findViewById(R.id.local_fp_status);
             localFpItemsContainer = (LinearLayout) findViewById(R.id.local_fp_items_container);
             btnLocalFpDone = (Button) findViewById(R.id.btn_local_fp_done);
 
-            if (btnLocalFpVlc != null) {
-                btnLocalFpVlc.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { runFingerprintAction("/api/indexer/fingerprint", "VLC Fingerprint"); }
-                });
-            }
-            if (btnLocalFpArt != null) {
-                btnLocalFpArt.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { runFingerprintAction("/api/indexer/fetch_art", "Album Art Fetcher"); }
-                });
-            }
-            if (btnLocalFpWrite != null) {
-                btnLocalFpWrite.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { runFingerprintAction("/api/indexer/write_tags", "Write Tags to Files"); }
+            if (btnLocalFpVerifyAll != null) {
+                btnLocalFpVerifyAll.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { runUnifiedVerifyAndArt((Button) v); }
                 });
             }
             if (btnLocalFpDone != null) {
@@ -1896,12 +2215,13 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(View v) {
                         showLocalScreen(4);
-                        switchLocalLibrarySubTab(currentLocalSubTab);
+                        switchLocalLibrarySubTab(currentLocalSubTab, (Button) v);
                     }
                 });
             }
 
             localSearchInput = (EditText) findViewById(R.id.local_search_input);
+            btnLocalSearch = (Button) findViewById(R.id.btn_local_search);
             btnLocalSearchClear = (Button) findViewById(R.id.btn_local_search_clear);
             btnLocalRescan = (Button) findViewById(R.id.btn_local_rescan);
             btnLocalFoldersManage = (Button) findViewById(R.id.btn_local_folders_manage);
@@ -1918,34 +2238,59 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(View v) {
                         showLocalScreen(3);
-                        switchReviewTab(0);
+                        currentReviewOffset = 0;
+                        currentReviewUnindexedOffset = 0;
+                        switchReviewTab(0, (Button) v);
                     }
                 });
             }
 
             if (btnLocalSubSongs != null) {
                 btnLocalSubSongs.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchLocalLibrarySubTab(0); }
+                    @Override public void onClick(View v) { switchLocalLibrarySubTab(0, (Button) v); }
                 });
             }
             if (btnLocalSubArtists != null) {
                 btnLocalSubArtists.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchLocalLibrarySubTab(1); }
+                    @Override public void onClick(View v) { switchLocalLibrarySubTab(1, (Button) v); }
                 });
             }
             if (btnLocalSubAlbums != null) {
                 btnLocalSubAlbums.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchLocalLibrarySubTab(2); }
+                    @Override public void onClick(View v) { switchLocalLibrarySubTab(2, (Button) v); }
                 });
             }
             if (btnLocalSubQueue != null) {
                 btnLocalSubQueue.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchLocalLibrarySubTab(3); }
+                    @Override public void onClick(View v) { switchLocalLibrarySubTab(3, (Button) v); }
                 });
             }
             if (btnLocalSubUnindexed != null) {
                 btnLocalSubUnindexed.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { switchLocalLibrarySubTab(4); }
+                    @Override public void onClick(View v) { switchLocalLibrarySubTab(4, (Button) v); }
+                });
+            }
+
+            if (btnLocalSearch != null) {
+                btnLocalSearch.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        executeLocalSearch((Button) v);
+                    }
+                });
+            }
+
+            if (localSearchInput != null) {
+                // Explicit Search only (matching Spotify: never contact PC on every keystroke)
+                localSearchInput.setOnKeyListener(new View.OnKeyListener() {
+                    @Override
+                    public boolean onKey(View v, int keyCode, KeyEvent event) {
+                        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
+                            executeLocalSearch(btnLocalSearch);
+                            return true;
+                        }
+                        return false;
+                    }
                 });
             }
 
@@ -1953,25 +2298,29 @@ public class MainActivity extends Activity {
                 btnLocalSearchClear.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        if (localSearchDebounceRunnable != null) {
-                            handler.removeCallbacks(localSearchDebounceRunnable);
-                        }
                         if (localSearchInput != null) {
-                            localSearchIgnoreTextChange = true;
                             localSearchInput.setText("");
-                            localSearchIgnoreTextChange = false;
                         }
+                        currentLocalCommittedQuery = "";
                         currentLocalFilterArtist = null;
                         currentLocalFilterAlbum = null;
                         currentLocalFilterAlbumArtist = null;
                         currentLocalSongsOffset = 0;
-                        if (currentLocalSubTab == 4) {
-                            loadLocalUnindexed("");
+                        currentLocalArtistsOffset = 0;
+                        currentLocalAlbumsOffset = 0;
+                        currentLocalUnindexedOffset = 0;
+                        Button trig = (Button) v;
+                        if (currentLocalSubTab == 1) {
+                            loadLocalArtists(trig);
+                        } else if (currentLocalSubTab == 2) {
+                            loadLocalAlbums(trig);
+                        } else if (currentLocalSubTab == 4) {
+                            loadLocalUnindexed("", trig);
                         } else {
                             if (currentLocalSubTab != 0) {
-                                switchLocalLibrarySubTab(0);
+                                switchLocalLibrarySubTab(0, trig);
                             } else {
-                                loadLocalSongs("");
+                                loadLocalSongs("", trig);
                             }
                         }
                     }
@@ -1982,7 +2331,7 @@ public class MainActivity extends Activity {
                 btnLocalRescan.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        startLocalScanAndShowProgress();
+                        startLocalScanAndShowProgress((Button) v);
                     }
                 });
             }
@@ -1992,40 +2341,16 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(View v) {
                         showLocalScreen(1);
-                        loadLocalFolderBrowser("");
+                        loadLocalFolderBrowser("", (Button) v);
                         loadConfiguredFolders();
                     }
                 });
             }
 
-            if (localSearchInput != null) {
-                localSearchInput.addTextChangedListener(new android.text.TextWatcher() {
-                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                    @Override
-                    public void afterTextChanged(android.text.Editable s) {
-                        if (localSearchIgnoreTextChange) return;
-                        final String q = s.toString().trim();
-                        if (localSearchDebounceRunnable != null) {
-                            handler.removeCallbacks(localSearchDebounceRunnable);
-                        }
-                        localSearchDebounceRunnable = new Runnable() {
-                            @Override
-                            public void run() {
-                                currentLocalSongsOffset = 0;
-                                if (currentLocalSubTab == 0) {
-                                    loadLocalSongs(q);
-                                } else if (currentLocalSubTab == 4) {
-                                    loadLocalUnindexed(q);
-                                }
-                            }
-                        };
-                        handler.postDelayed(localSearchDebounceRunnable, 250);
-                    }
-                });
-            }
-
             localNpThumb = (ImageView) findViewById(R.id.local_np_thumb);
+            if (localNpThumb != null) {
+                localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
+            }
             localNpTitle = (TextView) findViewById(R.id.local_np_title);
             localNpArtist = (TextView) findViewById(R.id.local_np_artist);
             btnLocalNpPlayPause = (Button) findViewById(R.id.btn_local_np_play_pause);
@@ -2036,15 +2361,25 @@ public class MainActivity extends Activity {
                 btnLocalNpPlayPause.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
+                        final Button btn = (Button) v;
+                        startButtonSpinner(btn);
+                        ApiClient.Callback cb = new ApiClient.Callback() {
+                            @Override public void onSuccess(String r) { stopButtonSpinner(btn); }
+                            @Override public void onError(String e) { stopButtonSpinner(btn); }
+                        };
                         if (isLocalPlaying) {
-                            if (api != null) api.get("/api/indexer/pause", null);
+                            if (api != null) api.get("/api/indexer/pause", cb);
+                            else stopButtonSpinner(btn);
                             isLocalPlaying = false;
                             btnLocalNpPlayPause.setText("Play");
                         } else {
                             isNpPlaying = false;
-                            if (api != null) api.get("/api/indexer/resume", null);
+                            if (api != null) api.get("/api/indexer/resume", cb);
+                            else stopButtonSpinner(btn);
                             isLocalPlaying = true;
                             btnLocalNpPlayPause.setText("Pause");
+                            handler.removeCallbacks(pollLocalPlayer);
+                            handler.postDelayed(pollLocalPlayer, 2500);
                         }
                     }
                 });
@@ -2054,7 +2389,7 @@ public class MainActivity extends Activity {
                 btnLocalNpNext.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        playNextLocalTrack();
+                        playNextLocalTrack((Button) v);
                     }
                 });
             }
@@ -2063,18 +2398,24 @@ public class MainActivity extends Activity {
                 btnLocalNpStop.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        if (api != null) api.get("/api/indexer/stop", null);
+                        final Button btn = (Button) v;
+                        startButtonSpinner(btn);
+                        if (api != null) {
+                            api.get("/api/indexer/stop", new ApiClient.Callback() {
+                                @Override public void onSuccess(String r) { stopButtonSpinner(btn); }
+                                @Override public void onError(String e) { stopButtonSpinner(btn); }
+                            });
+                        } else {
+                            stopButtonSpinner(btn);
+                        }
                         isLocalPlaying = false;
                         currentLocalNpPath = "";
                         lastLocalNpArtUrl = "";
                         if (btnLocalNpPlayPause != null) btnLocalNpPlayPause.setText("Play");
                         if (localNpTitle != null) localNpTitle.setText("Not Playing");
                         if (localNpArtist != null) localNpArtist.setText("");
-                        if (localNpThumb != null) localNpThumb.setImageResource(R.drawable.ic_folder);
-                        if (currentLocalSubTab == 0) {
-                            String q = localSearchInput != null ? localSearchInput.getText().toString().trim() : "";
-                            loadLocalSongs(q);
-                        }
+                        if (localNpThumb != null) localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
+                        updateLocalSongTitleHighlights();
                     }
                 });
             }
@@ -2104,6 +2445,7 @@ public class MainActivity extends Activity {
         try { npContext = (TextView) findViewById(R.id.np_context); } catch (Exception e) { android.util.Log.e("DEBUG", "npContext failed", e); }
         try { npArtist = (TextView) findViewById(R.id.np_artist); } catch (Exception e) { android.util.Log.e("DEBUG", "npArtist failed", e); }
         try { npAlbum = (TextView) findViewById(R.id.np_album); } catch (Exception e) { android.util.Log.e("DEBUG", "npAlbum failed", e); }
+        try { npAdLabel = (TextView) findViewById(R.id.np_ad_label); } catch (Exception e) {}
         try { volLabel = (TextView) findViewById(R.id.vol_label); } catch (Exception e) { android.util.Log.e("DEBUG", "volLabel failed", e); }
         try { 
             npArtwork = (ImageView) findViewById(R.id.np_artwork); 
@@ -2176,11 +2518,15 @@ public class MainActivity extends Activity {
         ((Button) findViewById(R.id.btn_refresh)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                final Button refreshBtn = (Button) v;
+                startButtonSpinner(refreshBtn);
+                hasInitialNpLoaded = false;
                 showNpLoading("Refreshing...");
                 updateConnectionStatus(STATUS_CONNECTING);
                 npTitle.setText("Refreshing...");
                 npArtist.setText("");
                 npAlbum.setText("");
+                if (npAdLabel != null) npAdLabel.setVisibility(View.GONE);
                 npArtwork.setImageBitmap(null);
                 ProgressBar npArtProgress = (ProgressBar) findViewById(R.id.np_art_progress);
                 if (npArtProgress != null) {
@@ -2218,12 +2564,14 @@ public class MainActivity extends Activity {
                 Button btnLike = (Button) findViewById(R.id.btn_np_like);
                 if (btnLike != null) { btnLike.setText("Like"); btnLike.setTextColor(0xFFffffff); }
 
-                // Immediately poll the server again for everything
+                if (tabLocalMusic != null && tabLocalMusic.getVisibility() == View.VISIBLE) {
+                    refreshLocalMusicState();
+                } else if (tabSettings != null && tabSettings.getVisibility() == View.VISIBLE) {
+                    refreshSystemStats(null);
+                }
+                fetchSongInfoNow(refreshBtn);
                 handler.removeCallbacks(pollSpotify);
-                handler.removeCallbacks(pollSystemStats);
-                
-                handler.post(pollSpotify);
-                handler.post(pollSystemStats);
+                handler.postDelayed(pollSpotify, 2000);
             }
         });
     }
@@ -2640,29 +2988,65 @@ public class MainActivity extends Activity {
         currentIp = ip;
         prefs.edit().putString("last_ip", ip).commit();
         api = new ApiClient(ip);
-        
+        hasInitialNpLoaded = false;
+
+        final Button clickedIpBtn = resolveRecentTappedButton();
+        if (clickedIpBtn != null) startButtonSpinner(clickedIpBtn);
         updateConnectionStatus(STATUS_CONNECTING);
         final int loadId = startLoading("Connecting to " + ip + "...");
         final String appVersion = getCurrentTabletVersion();
         api.get("/api/status", new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
+                if (clickedIpBtn != null) stopButtonSpinner(clickedIpBtn);
                 stopLoading(loadId);
                 onConnectionSuccess();
+                String serverVer = appVersion;
                 try {
                     org.json.JSONObject json = new org.json.JSONObject(response);
-                    String serverVersion = json.optString("version", appVersion);
-                    checkForTabletUpdate(appVersion, serverVersion);
+                    serverVer = json.optString("version", appVersion);
                 } catch (Exception e) {
                     showToast("Connected", true);
                 }
+                final String finalServerVer = serverVer;
+
                 screenConnection.setVisibility(View.GONE);
                 screenMain.setVisibility(View.VISIBLE);
-                switchTab(0);
+
+                // Immediately load Now Playing, Volume, Audio State, and Quality Config without a 2s stall!
+                switchTab(TAB_SPOTIFY);
+                switchMusicSubTab(0);
+                syncQualityPrefsFromServer();
+                setupAudioControls();
+                api.get("/api/volume/current", new ApiClient.Callback() {
+                    @Override
+                    public void onSuccess(String volResp) {
+                        try {
+                            JSONObject vJson = new JSONObject(volResp);
+                            int v = vJson.optInt("volume", -1);
+                            if (v >= 0) {
+                                if (volLabel != null) volLabel.setText(v + "%");
+                                if (seekBarVolume != null && !isTrackingVolume) seekBarVolume.setProgress(v);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    @Override public void onError(String err) {}
+                });
+                handler.removeCallbacks(pollSpotify);
+                handler.postDelayed(pollSpotify, 2000);
                 probeLatencyBurst(2);
+
+                // Run tablet update check asynchronously after Now Playing load has already dispatched
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        checkForTabletUpdate(appVersion, finalServerVer);
+                    }
+                }, 400);
             }
             @Override
             public void onError(String error) {
+                if (clickedIpBtn != null) stopButtonSpinner(clickedIpBtn);
                 stopLoading(loadId);
                 consecutiveConnectionFailures = 2;
                 updateConnectionStatus(STATUS_OFFLINE);
@@ -2723,15 +3107,26 @@ public class MainActivity extends Activity {
         if (index == TAB_LOCAL_MUSIC) {
             refreshLocalMusicState();
             handler.removeCallbacks(pollLocalPlayer);
-            handler.postDelayed(pollLocalPlayer, 3000);
+            handler.postDelayed(pollLocalPlayer, 2500);
         } else {
             localArtLoadGeneration++;
             clearContainerViews(localLibraryItemsContainer);
             handler.removeCallbacks(pollLocalPlayer);
         }
+
+        if (index == TAB_SETTINGS) {
+            updateLocalQualitySettingsUi();
+            refreshSystemStats(null);
+        }
+
+        if (index == TAB_SPOTIFY) {
+            handler.removeCallbacks(pollSpotify);
+            handler.postDelayed(pollSpotify, 500);
+        }
     }
 
     private void switchMusicSubTab(int index) {
+        final Button subBtn = (musicSubTabButtons != null && index >= 0 && index < musicSubTabButtons.length) ? musicSubTabButtons[index] : null;
         if (musicNowPlayingContainer != null) {
             musicNowPlayingContainer.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
         } else if (musicNowPlaying != null) {
@@ -2748,22 +3143,26 @@ public class MainActivity extends Activity {
         }
         
         if (index == 0) {
-            showNpLoading("Loading Now Playing...");
+            if (!hasInitialNpLoaded) {
+                showNpLoading("Loading Now Playing...");
+            }
             if (api != null) {
-                beginTask(false);
+                if (subBtn != null) startButtonSpinner(subBtn);
                 api.getTimed("/api/spotify/now_playing", new ApiClient.TimedCallback() {
                     @Override
                     public void onSuccess(final String response, final ApiClient.RequestMetrics metrics) {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
+                                if (subBtn != null) stopButtonSpinner(subBtn);
                                 hideNpLoading();
                                 onConnectionSuccess();
                                 try {
                                     JSONObject json = new JSONObject(response);
                                     updateNowPlayingFromJson(json, metrics);
                                 } catch (Exception e) {}
-                                endTask(2000);
+                                handler.removeCallbacks(pollSpotify);
+                                handler.postDelayed(pollSpotify, 2000);
                             }
                         });
                     }
@@ -2772,9 +3171,11 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
+                                if (subBtn != null) stopButtonSpinner(subBtn);
                                 hideNpLoading();
                                 onConnectionFailure();
-                                endTask(2000);
+                                handler.removeCallbacks(pollSpotify);
+                                handler.postDelayed(pollSpotify, 2000);
                             }
                         });
                     }
@@ -2820,19 +3221,19 @@ public class MainActivity extends Activity {
 
     private void setupMusicControls() {
         ((Button) findViewById(R.id.btn_play_pause)).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { sendCommand("/api/command/spotify_play_pause"); }
+            @Override public void onClick(View v) { sendCommand((Button) v, "/api/command/spotify_play_pause"); }
         });
         ((Button) findViewById(R.id.btn_next)).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { sendCommand("/api/command/spotify_next"); }
+            @Override public void onClick(View v) { sendCommand((Button) v, "/api/command/spotify_next"); }
         });
         ((Button) findViewById(R.id.btn_prev)).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { sendCommand("/api/command/spotify_prev"); }
+            @Override public void onClick(View v) { sendCommand((Button) v, "/api/command/spotify_prev"); }
         });
         ((Button) findViewById(R.id.btn_seek_fwd)).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { seekTo(15000, false); }
+            @Override public void onClick(View v) { pulseButtonSpinnerBriefly((Button) v, 350); seekTo(15000, false); }
         });
         ((Button) findViewById(R.id.btn_seek_back)).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { seekTo(-15000, false); }
+            @Override public void onClick(View v) { pulseButtonSpinnerBriefly((Button) v, 350); seekTo(-15000, false); }
         });
         final Button btnNpLike = (Button) findViewById(R.id.btn_np_like);
         if (btnNpLike != null) {
@@ -2843,9 +3244,9 @@ public class MainActivity extends Activity {
                         btnNpLike.setText("Like: " + (isLiked ? "YES" : "NO"));
                         btnNpLike.setTextColor(isLiked ? 0xFF00d4ff : 0xFFffffff);
                         if (isLiked) {
-                            sendCommand("/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(currentNpUri));
+                            sendCommand(btnNpLike, "/api/spotify/library/add?uri=" + java.net.URLEncoder.encode(currentNpUri));
                         } else {
-                            sendCommand("/api/spotify/library/remove?uri=" + java.net.URLEncoder.encode(currentNpUri));
+                            sendCommand(btnNpLike, "/api/spotify/library/remove?uri=" + java.net.URLEncoder.encode(currentNpUri));
                         }
                     }
                 }
@@ -2873,11 +3274,11 @@ public class MainActivity extends Activity {
                 @Override
                 public void onStopTrackingTouch(SeekBar seekBar) {
                     isTrackingVolume = false;
-                    api.get("/api/volume/set?vol=" + seekBar.getProgress(), null);
+                    if (api != null) api.get("/api/volume/set?vol=" + seekBar.getProgress(), null);
                 }
             });
 
-            Button btnVolDown = (Button) findViewById(R.id.btn_vol_down);
+            final Button btnVolDown = (Button) findViewById(R.id.btn_vol_down);
             if (btnVolDown != null) {
                 btnVolDown.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -2885,12 +3286,18 @@ public class MainActivity extends Activity {
                         int newVol = Math.max(0, current - 5);
                         seekBarVolume.setProgress(newVol);
                         if (volLabel != null) volLabel.setText(newVol + "%");
-                        api.get("/api/volume/set?vol=" + newVol, null);
+                        if (api != null) {
+                            startButtonSpinner(btnVolDown);
+                            api.get("/api/volume/set?vol=" + newVol, new ApiClient.Callback() {
+                                @Override public void onSuccess(String r) { stopButtonSpinner(btnVolDown); }
+                                @Override public void onError(String e) { stopButtonSpinner(btnVolDown); }
+                            });
+                        }
                     }
                 });
             }
 
-            Button btnVolUp = (Button) findViewById(R.id.btn_vol_up);
+            final Button btnVolUp = (Button) findViewById(R.id.btn_vol_up);
             if (btnVolUp != null) {
                 btnVolUp.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -2898,7 +3305,13 @@ public class MainActivity extends Activity {
                         int newVol = Math.min(100, current + 5);
                         seekBarVolume.setProgress(newVol);
                         if (volLabel != null) volLabel.setText(newVol + "%");
-                        api.get("/api/volume/set?vol=" + newVol, null);
+                        if (api != null) {
+                            startButtonSpinner(btnVolUp);
+                            api.get("/api/volume/set?vol=" + newVol, new ApiClient.Callback() {
+                                @Override public void onSuccess(String r) { stopButtonSpinner(btnVolUp); }
+                                @Override public void onError(String e) { stopButtonSpinner(btnVolUp); }
+                            });
+                        }
                     }
                 });
             }
@@ -2912,10 +3325,11 @@ public class MainActivity extends Activity {
                     shuffleOn = !shuffleOn;
                     btnShuffle.setText("Shuffle: " + (shuffleOn ? "ON" : "OFF"));
                     btnShuffle.setTextColor(shuffleOn ? 0xFF00d4ff : 0xFFffffff);
+                    startButtonSpinner(btnShuffle);
                     beginTask(true);
                     api.get("/api/spotify/shuffle?state=" + (shuffleOn ? "true" : "false"), new ApiClient.Callback() {
-                        @Override public void onSuccess(String r) { endTask(2000); showToast("Shuffle " + (shuffleOn ? "ON" : "OFF"), true); }
-                        @Override public void onError(String error) { endTask(2000); showToast("Shuffle failed", false); }
+                        @Override public void onSuccess(String r) { stopButtonSpinner(btnShuffle); endTask(2000); showToast("Shuffle " + (shuffleOn ? "ON" : "OFF"), true); }
+                        @Override public void onError(String error) { stopButtonSpinner(btnShuffle); endTask(2000); showToast("Shuffle failed", false); }
                     });
                 }
             });
@@ -2935,10 +3349,11 @@ public class MainActivity extends Activity {
                     btnRepeat.setText("Repeat: " + label);
                     btnRepeat.setTextColor(repeatState.equals("off") ? 0xFFffffff : 0xFF00d4ff);
                     final String st = repeatState;
+                    startButtonSpinner(btnRepeat);
                     beginTask(true);
                     api.get("/api/spotify/repeat?state=" + st, new ApiClient.Callback() {
-                        @Override public void onSuccess(String r) { endTask(2000); showToast("Repeat: " + st, true); }
-                        @Override public void onError(String e) { endTask(2000); showToast("Repeat failed", false); }
+                        @Override public void onSuccess(String r) { stopButtonSpinner(btnRepeat); endTask(2000); showToast("Repeat: " + st, true); }
+                        @Override public void onError(String e) { stopButtonSpinner(btnRepeat); endTask(2000); showToast("Repeat failed", false); }
                     });
                 }
             });
@@ -4200,6 +4615,7 @@ public class MainActivity extends Activity {
             public void onSuccess(String response) {
                 stopLoading(loadId);
                 LinearLayout container = (LinearLayout) findViewById(R.id.queue_content);
+                if (container == null) return;
                 clearContainerViews(container);
                 try {
                     JSONObject json = new JSONObject(response);
@@ -4210,137 +4626,67 @@ public class MainActivity extends Activity {
                         for (int i = 0; i < items.length(); i++) {
                             final JSONObject item = items.getJSONObject(i);
                             final String uri = item.optString("uri", "");
+                            final String name = item.optString("name", item.optString("title", "Unknown"));
+                            String artist = item.optString("artist", "");
+                            if (artist.isEmpty()) {
+                                JSONArray arrA = item.optJSONArray("artists");
+                                if (arrA != null && arrA.length() > 0) {
+                                    StringBuilder sbA = new StringBuilder();
+                                    for (int ai = 0; ai < arrA.length(); ai++) {
+                                        JSONObject ao = arrA.optJSONObject(ai);
+                                        String an = ao != null ? ao.optString("name", "") : arrA.optString(ai, "");
+                                        if (an != null && !an.trim().isEmpty()) {
+                                            if (sbA.length() > 0) sbA.append(", ");
+                                            sbA.append(an.trim());
+                                        }
+                                    }
+                                    artist = sbA.toString();
+                                }
+                            }
+                            JSONObject albObj = item.optJSONObject("album");
+                            final String album = albObj != null ? albObj.optString("name", "") : item.optString("album", "");
+                            final String imgDirect = item.optString("image", item.optString("image_url", ""));
+
                             LinearLayout row = new LinearLayout(MainActivity.this);
                             row.setOrientation(LinearLayout.HORIZONTAL);
                             row.setPadding(10, 15, 10, 15);
                             row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-                            
-                            if (prefs.getBoolean("show_album_art", true)) {
-                                final RelativeLayout artContainer = new RelativeLayout(MainActivity.this);
-                                artContainer.setLayoutParams(new LinearLayout.LayoutParams(100, 100));
-                                artContainer.setPadding(0, 0, 15, 0);
-                                row.addView(artContainer);
-                                
-                                final ImageView img = new ImageView(MainActivity.this);
-                                img.setLayoutParams(new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.FILL_PARENT, RelativeLayout.LayoutParams.FILL_PARENT));
-                                artContainer.addView(img);
-                                
-                                final ProgressBar pb = new ProgressBar(MainActivity.this);
-                                RelativeLayout.LayoutParams pbParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                                pbParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                                pb.setLayoutParams(pbParams);
-                                pb.setVisibility(View.GONE);
-                                artContainer.addView(pb);
-                                
-                                final LinearLayout errLayout = new LinearLayout(MainActivity.this);
-                                errLayout.setOrientation(LinearLayout.VERTICAL);
-                                errLayout.setGravity(android.view.Gravity.CENTER);
-                                RelativeLayout.LayoutParams errParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-                                errParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-                                errLayout.setLayoutParams(errParams);
-                                errLayout.setVisibility(View.GONE);
-                                
-                                final TextView errText = new TextView(MainActivity.this);
-                                errText.setTextColor(0xFFFFFFFF);
-                                errText.setTextSize(10);
-                                errText.setGravity(android.view.Gravity.CENTER);
-                                errLayout.addView(errText);
-                                
-                                final Button retryBtn = new Button(MainActivity.this);
-                                retryBtn.setText("Retry");
-                                retryBtn.setTextSize(10);
-                                retryBtn.setPadding(2, 2, 2, 2);
-                                styleDynamicButton(retryBtn);
-                                errLayout.addView(retryBtn);
-                                
-                                artContainer.addView(errLayout);
-                                
-                                final Runnable fetchImage = new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        img.setTag(null);
-                                        img.setImageBitmap(null);
-                                        errLayout.setVisibility(View.GONE);
-                                        
-                                        if (uri.isEmpty()) {
-                                            pb.setVisibility(View.GONE);
-                                            img.setImageResource(R.drawable.ic_error);
-                                            errText.setText("URL missing");
-                                            errLayout.setVisibility(View.VISIBLE);
-                                            return;
-                                        }
-                                        
-                                        pb.setVisibility(View.VISIBLE);
-                                        api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(uri), new ApiClient.Callback() {
-                                            @Override public void onSuccess(String response) {
-                                                try {
-                                                    JSONObject j = new JSONObject(response);
-                                                    final String imgUrl = j.optString("thumbnail_url", "");
-                                                    if (!imgUrl.isEmpty()) {
-                                                        img.setTag(imgUrl);
-                                                        Bitmap cached = bitmapCache.get(imgUrl);
-                                                        if (cached != null) {
-                                                            pb.setVisibility(View.GONE);
-                                                            img.setImageBitmap(cached);
-                                                            return;
-                                                        }
-                                                        new AsyncTask<Void, Void, Bitmap>() {
-                                                            @Override protected Bitmap doInBackground(Void... voids) {
-                                                                return downloadAndDecodeBitmap(imgUrl, 100, 100, false);
-                                                            }
-                                                            @Override protected void onPostExecute(Bitmap b) {
-                                                                pb.setVisibility(View.GONE);
-                                                                if (b != null) {
-                                                                    bitmapCache.put(imgUrl, b);
-                                                                    if (imgUrl.equals(img.getTag())) {
-                                                                        img.setImageBitmap(b);
-                                                                    }
-                                                                } else {
-                                                                    if (imgUrl.equals(img.getTag())) {
-                                                                        showError("Download failed");
-                                                                    }
-                                                                }
-                                                            }
-                                                        }.execute();
-                                                    } else showError("URL missing");
-                                                } catch (Exception e) { showError("URL missing"); }
-                                            }
-                                            @Override public void onError(String error) { showError("URL missing"); }
-                                            
-                                            private void showError(String msg) {
-                                                pb.setVisibility(View.GONE);
-                                                img.setImageResource(R.drawable.ic_error);
-                                                errText.setText(msg);
-                                                errLayout.setVisibility(View.VISIBLE);
-                                            }
-                                        });
-                                    }
-                                };
-                                
-                                retryBtn.setOnClickListener(new View.OnClickListener() {
-                                    @Override public void onClick(View v) { fetchImage.run(); }
-                                });
-                                
-                                fetchImage.run();
-                            }
-                            
+
+                            attachArtworkThumbnail(row, uri, imgDirect, false);
+
                             TextView num = new TextView(MainActivity.this);
                             num.setText((i + 1) + ". ");
                             num.setTextColor(0xFF8892b0);
                             num.setTextSize(16);
                             row.addView(num);
-                            
-                            TextView tv = new TextView(MainActivity.this);
-                            String name = item.optString("name", item.optString("title", "Unknown"));
-                            String artist = item.optString("artist", "");
-                            tv.setText(artist.isEmpty() ? name : name + " - " + artist);
-                            tv.setTextColor(0xFFffffff);
-                            tv.setTextSize(16);
-                            tv.setSingleLine(true);
-                            tv.setEllipsize(TextUtils.TruncateAt.END);
-                            tv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-                            row.addView(tv);
-                            
+
+                            LinearLayout textCol = new LinearLayout(MainActivity.this);
+                            textCol.setOrientation(LinearLayout.VERTICAL);
+                            textCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+                            TextView tvTitle = new TextView(MainActivity.this);
+                            tvTitle.setText(name);
+                            tvTitle.setTextSize(16);
+                            if (!uri.isEmpty() && uri.equals(currentNpUri)) {
+                                tvTitle.setTextColor(0xFF00FFaa);
+                            } else {
+                                tvTitle.setTextColor(0xFFFFFFFF);
+                            }
+                            tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+                            tvTitle.setSingleLine(true);
+                            tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+                            textCol.addView(tvTitle);
+
+                            TextView tvSub = new TextView(MainActivity.this);
+                            tvSub.setText(formatMediaSubLabel("track", artist, album));
+                            tvSub.setTextSize(13);
+                            tvSub.setTextColor(0xFF8892b0);
+                            tvSub.setSingleLine(true);
+                            tvSub.setEllipsize(TextUtils.TruncateAt.END);
+                            textCol.addView(tvSub);
+
+                            row.addView(textCol);
+
                             final int queuePos = i;
                             final int totalQueueItems = items.length();
                             final String trackDisplayName = name;
@@ -4351,13 +4697,12 @@ public class MainActivity extends Activity {
                             if (!uri.isEmpty()) {
                                 Button btnPlay = new Button(MainActivity.this);
                                 btnPlay.setText("Play");
-                                btnPlay.setPadding(16, 10, 16, 10);
                                 styleDynamicButton(btnPlay);
                                 btnPlay.setOnClickListener(new View.OnClickListener() {
                                     @Override public void onClick(View v) {
                                         currentContextUri = "";
                                         if (npContext != null) npContext.setVisibility(View.GONE);
-                                        sendCommand("/api/spotify/play?uri=" + java.net.URLEncoder.encode(uri));
+                                        sendCommand((Button) v, "/api/spotify/play?uri=" + java.net.URLEncoder.encode(uri));
                                     }
                                 });
                                 btns.addView(btnPlay);
@@ -4366,7 +4711,6 @@ public class MainActivity extends Activity {
                             if (queuePos > 0) {
                                 Button btnUp = new Button(MainActivity.this);
                                 btnUp.setText("Up");
-                                btnUp.setPadding(14, 10, 14, 10);
                                 styleDynamicButton(btnUp);
                                 btnUp.setOnClickListener(new View.OnClickListener() {
                                     @Override public void onClick(View v) {
@@ -4379,7 +4723,6 @@ public class MainActivity extends Activity {
                             if (queuePos < totalQueueItems - 1) {
                                 Button btnDown = new Button(MainActivity.this);
                                 btnDown.setText("Down");
-                                btnDown.setPadding(14, 10, 14, 10);
                                 styleDynamicButton(btnDown);
                                 btnDown.setOnClickListener(new View.OnClickListener() {
                                     @Override public void onClick(View v) {
@@ -4392,7 +4735,6 @@ public class MainActivity extends Activity {
                             if (totalQueueItems > 1) {
                                 Button btnMove = new Button(MainActivity.this);
                                 btnMove.setText("Move");
-                                btnMove.setPadding(14, 10, 14, 10);
                                 styleDynamicButton(btnMove);
                                 btnMove.setOnClickListener(new View.OnClickListener() {
                                     @Override public void onClick(View v) {
@@ -4404,7 +4746,6 @@ public class MainActivity extends Activity {
 
                             Button btnRemove = new Button(MainActivity.this);
                             btnRemove.setText("Remove");
-                            btnRemove.setPadding(14, 10, 14, 10);
                             styleDynamicButton(btnRemove);
                             btnRemove.setOnClickListener(new View.OnClickListener() {
                                 @Override public void onClick(View v) {
@@ -4414,7 +4755,6 @@ public class MainActivity extends Activity {
                             btns.addView(btnRemove);
 
                             row.addView(btns);
-                            
                             container.addView(row);
                         }
                     }
@@ -4628,8 +4968,58 @@ public class MainActivity extends Activity {
             if (btnTestLatency != null) {
                 btnTestLatency.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        pulseButtonSpinnerBriefly((Button) v, 500);
                         probeLatencyBurst(3);
                         showToast("Measured link & device latencies", true);
+                    }
+                });
+            }
+
+            btnRefreshStats = (Button) findViewById(R.id.btn_refresh_stats);
+            if (btnRefreshStats != null) {
+                btnRefreshStats.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        refreshSystemStats((Button) v);
+                    }
+                });
+            }
+
+            btnLocalQualityDefault = (Button) findViewById(R.id.btn_local_quality_default);
+            localQualitySongsSummary = (TextView) findViewById(R.id.local_quality_songs_summary);
+            btnLocalQualityManageSongs = (Button) findViewById(R.id.btn_local_quality_manage_songs);
+            updateLocalQualitySettingsUi();
+
+            if (btnLocalQualityDefault != null) {
+                btnLocalQualityDefault.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        pulseButtonSpinnerBriefly((Button) v, 250);
+                        final String[] labels = new String[]{
+                            "Always Ask (Show Quality Popup)",
+                            "Always Play Highest Quality",
+                            "Always Play Lowest Quality"
+                        };
+                        final String[] vals = new String[]{"ask", "highest", "lowest"};
+                        new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("All Songs Multi-Quality Rule")
+                            .setItems(labels, new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    setGlobalQualityPref(vals[which]);
+                                    updateLocalQualitySettingsUi();
+                                    showToast("Default quality rule: " + formatQualityRuleLabel(vals[which]), true);
+                                }
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                    }
+                });
+            }
+
+            if (btnLocalQualityManageSongs != null) {
+                btnLocalQualityManageSongs.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        pulseButtonSpinnerBriefly((Button) v, 250);
+                        showManagePerSongQualityRulesDialog();
                     }
                 });
             }
@@ -4715,7 +5105,8 @@ public class MainActivity extends Activity {
         
         int id = v.getId();
         if (id == R.id.lyrics_content || id == R.id.library_content || id == R.id.search_results || id == R.id.queue_content ||
-            id == R.id.local_library_items_container || id == R.id.local_np_bar ||
+            id == R.id.local_library_items_container || id == R.id.local_fp_items_container || id == R.id.local_fp_live_card ||
+            id == R.id.local_np_bar ||
             id == R.id.connection_status_container || id == R.id.connection_status_dot || id == R.id.connection_status_text ||
             id == R.id.np_loading_overlay || id == R.id.np_loading_text) {
             return;
@@ -4757,9 +5148,9 @@ public class MainActivity extends Activity {
                 b.setBackgroundResource(android.R.drawable.btn_default);
                 b.setTextColor(android.graphics.Color.BLACK);
             } else if ("light".equals(theme)) {
-                if (b.getId() == R.id.btn_play_pause) {
+                if (b.getId() == R.id.btn_play_pause || b.getId() == R.id.btn_local_fp_verify_all) {
                     b.setBackgroundColor(android.graphics.Color.parseColor("#00d4ff"));
-                    b.setTextColor(android.graphics.Color.WHITE);
+                    b.setTextColor(b.getId() == R.id.btn_local_fp_verify_all ? 0xFF0a0e1a : android.graphics.Color.WHITE);
                 } else if (b.getId() == R.id.btn_shutdown) {
                     b.setBackgroundColor(android.graphics.Color.parseColor("#ff5252"));
                     b.setTextColor(android.graphics.Color.WHITE);
@@ -4778,6 +5169,9 @@ public class MainActivity extends Activity {
                 if (b.getId() == R.id.btn_play_pause) {
                     b.setBackgroundColor(android.graphics.Color.parseColor("#00d4ff"));
                     b.setTextColor(android.graphics.Color.WHITE);
+                } else if (b.getId() == R.id.btn_local_fp_verify_all) {
+                    b.setBackgroundColor(android.graphics.Color.parseColor("#00d4ff"));
+                    b.setTextColor(0xFF0a0e1a);
                 } else if (b.getId() == R.id.btn_shutdown) {
                     b.setBackgroundColor(android.graphics.Color.parseColor("#ff5252"));
                     b.setTextColor(android.graphics.Color.WHITE);
@@ -4900,6 +5294,10 @@ public class MainActivity extends Activity {
     }
 
     private void sendCommand(final String endpoint) {
+        sendCommand(resolveRecentTappedButton(), endpoint);
+    }
+
+    private void sendCommand(final Button triggerBtn, final String endpoint) {
         final boolean isPlaybackChange = endpoint.contains("spotify_next") ||
             endpoint.contains("spotify_prev") ||
             endpoint.contains("spotify_play_pause") ||
@@ -4910,23 +5308,29 @@ public class MainActivity extends Activity {
             isLocalPlaying = false;
             if (btnLocalNpPlayPause != null) btnLocalNpPlayPause.setText("Play");
         }
-        final boolean isTrackChange = endpoint.contains("spotify_next") ||
-            endpoint.contains("spotify_prev") ||
-            endpoint.contains("spotify_play_pause") ||
-            endpoint.contains("/api/spotify/play");
-        final int loadId = startLoading("Waiting for PC...", isPlaybackChange);
+        if (triggerBtn != null) {
+            startButtonSpinner(triggerBtn);
+        }
+        if (api == null) {
+            if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+            return;
+        }
+        beginTask(isPlaybackChange);
         api.get(endpoint, new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
-                if (isTrackChange && api != null) {
-                    fetchSongInfoNow();
+                endTask(1500);
+                if (isPlaybackChange && api != null) {
+                    fetchSongInfoNow(triggerBtn);
+                } else if (triggerBtn != null) {
+                    stopButtonSpinner(triggerBtn);
                 }
-                stopLoading(loadId);
                 showToast("Successfully completed", true);
             }
             @Override
             public void onError(String error) {
-                stopLoading(loadId);
+                endTask(1500);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed: " + error, false);
             }
         });
@@ -4941,10 +5345,21 @@ public class MainActivity extends Activity {
         }, 2000);
     }
 
+    private String buildNowPlayingArtKey(String uri, String title, String artist, boolean isAd) {
+        if (uri != null && !uri.isEmpty() && !isAd && !uri.startsWith("spotify:ad:")) {
+            return uri;
+        }
+        return "smtc:" + (uri != null ? uri : "") + "|" + (title != null ? title : "") + "|" + (artist != null ? artist : "") + "|" + (isAd ? "1" : "0");
+    }
+
     private String lastArtUri = "";
     private void loadAlbumArt(final String uri) {
-        if (uri.equals(lastArtUri)) return;
-        lastArtUri = uri;
+        loadAlbumArt(uri, buildNowPlayingArtKey(uri, lastNpTitle, lastNpArtist, lastIsAd));
+    }
+
+    private void loadAlbumArt(final String uri, final String artCacheKey) {
+        if (artCacheKey != null && !artCacheKey.isEmpty() && artCacheKey.equals(lastArtUri)) return;
+        lastArtUri = artCacheKey != null ? artCacheKey : uri;
         
         final boolean pixelPerfect = prefs.getBoolean("pixel_perfect_art", false);
         if (npArtwork != null) {
@@ -4958,6 +5373,7 @@ public class MainActivity extends Activity {
 
         npArtwork.setTag(null);
         npArtwork.setImageBitmap(null);
+        npArtwork.setImageDrawable(null);
         if (npArtProgress != null) {
             npArtProgress.setVisibility(View.VISIBLE);
             npArtProgress.setIndeterminate(false);
@@ -4965,23 +5381,15 @@ public class MainActivity extends Activity {
         }
         if (npArtErrorLayout != null) npArtErrorLayout.setVisibility(View.GONE);
 
-        if (uri.isEmpty()) {
+        if (api == null) {
             if (npArtProgress != null) npArtProgress.setVisibility(View.GONE);
-            npArtwork.setImageResource(R.drawable.ic_error);
-            if (npArtErrorLayout != null) npArtErrorLayout.setVisibility(View.VISIBLE);
-            if (npArtErrorText != null) npArtErrorText.setText("cannot get url");
-            if (npArtRetryBtn != null) {
-                npArtRetryBtn.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        lastArtUri = "";
-                        loadAlbumArt(currentNpUri);
-                    }
-                });
-            }
+            npArtwork.setImageDrawable(new NoArtPlaceholderDrawable(false));
             return;
         }
-        
-        api.get("/api/proxy_art?uri=" + java.net.URLEncoder.encode(uri), new ApiClient.Callback() {
+
+        String safeUriParam = "";
+        try { safeUriParam = java.net.URLEncoder.encode(uri != null ? uri : "", "UTF-8"); } catch (Exception ignored) {}
+        api.get("/api/proxy_art?current=1&uri=" + safeUriParam, new ApiClient.Callback() {
             @Override public void onSuccess(String response) {
                 try {
                     JSONObject json = new JSONObject(response);
@@ -4998,7 +5406,14 @@ public class MainActivity extends Activity {
                         }
                         new AsyncTask<Void, Void, Bitmap>() {
                             @Override protected Bitmap doInBackground(Void... voids) {
-                                return downloadAndDecodeBitmap(imgUrl, 500, 500, pixelPerfect);
+                                Bitmap primary = downloadAndDecodeBitmap(imgUrl, 500, 500, pixelPerfect);
+                                if (primary != null) return primary;
+                                // Secondary fallback: try Windows Media Playback (SMTC) thumbnail directly if Spotify CDN failed
+                                if (currentIp != null && !currentIp.isEmpty() && !imgUrl.contains("/api/spotify/smtc_art")) {
+                                    String smtcFallbackUrl = "http://" + currentIp + ":8080/api/spotify/smtc_art?t=" + System.currentTimeMillis();
+                                    return downloadAndDecodeBitmap(smtcFallbackUrl, 500, 500, pixelPerfect);
+                                }
+                                return null;
                             }
                             @Override protected void onPostExecute(Bitmap b) {
                                 if (b != null) {
@@ -5010,13 +5425,13 @@ public class MainActivity extends Activity {
                                     }
                                 } else {
                                     if (imgUrl.equals(npArtwork.getTag())) {
-                                        showErrorState("Download failed");
+                                        showErrorState("No cover art available");
                                     }
                                 }
                             }
                         }.execute();
                     } else {
-                        showErrorState("cannot get url");
+                        showNoArtState();
                     }
                 } catch (Exception e) { showErrorState("cannot get url"); }
             }
@@ -5046,14 +5461,21 @@ public class MainActivity extends Activity {
                 }
             }
 
+            private void showNoArtState() {
+                if (npArtProgress != null) npArtProgress.setVisibility(View.GONE);
+                if (npArtErrorLayout != null) npArtErrorLayout.setVisibility(View.GONE);
+                npArtwork.setImageDrawable(new NoArtPlaceholderDrawable(false));
+            }
+
             private void showErrorState(String errorMsg) {
                 if (npArtProgress != null) npArtProgress.setVisibility(View.GONE);
-                npArtwork.setImageResource(R.drawable.ic_error);
+                npArtwork.setImageDrawable(new NoArtPlaceholderDrawable(false));
                 if (npArtErrorLayout != null) npArtErrorLayout.setVisibility(View.VISIBLE);
                 if (npArtErrorText != null) npArtErrorText.setText(errorMsg);
                 if (npArtRetryBtn != null) {
                     npArtRetryBtn.setOnClickListener(new View.OnClickListener() {
                         @Override public void onClick(View v) {
+                            pulseButtonSpinnerBriefly((Button) v, 400);
                             lastArtUri = "";
                             loadAlbumArt(currentNpUri);
                         }
@@ -5688,6 +6110,494 @@ public class MainActivity extends Activity {
     }
 
     // =========================================================================
+    // LOCAL MUSIC AUDIO QUALITY PREFERENCES & POPUP
+    // =========================================================================
+
+    private String getGlobalQualityPref() {
+        String val = prefs != null ? prefs.getString("local_quality_global", "ask") : "ask";
+        if ("highest".equalsIgnoreCase(val)) return "highest";
+        if ("lowest".equalsIgnoreCase(val)) return "lowest";
+        return "ask";
+    }
+
+    private void setGlobalQualityPref(String rule) {
+        String norm = "ask";
+        if ("highest".equalsIgnoreCase(rule)) norm = "highest";
+        else if ("lowest".equalsIgnoreCase(rule)) norm = "lowest";
+        if (prefs != null) {
+            prefs.edit().putString("local_quality_global", norm).commit();
+        }
+        if (api != null) {
+            try {
+                api.get("/api/config/set?key=local_quality_global&value=" + java.net.URLEncoder.encode(norm, "UTF-8"), null);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private JSONObject getPerSongQualityRulesJson() {
+        if (prefs == null) return new JSONObject();
+        String raw = prefs.getString("local_quality_songs", "{}");
+        try {
+            return new JSONObject(raw != null && !raw.isEmpty() ? raw : "{}");
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private JSONObject getPerSongQualityLabelsJson() {
+        if (prefs == null) return new JSONObject();
+        String raw = prefs.getString("local_quality_song_labels", "{}");
+        try {
+            return new JSONObject(raw != null && !raw.isEmpty() ? raw : "{}");
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private void savePerSongQualityRulesJson(JSONObject rules, JSONObject labels) {
+        String rulesStr = rules != null ? rules.toString() : "{}";
+        String labelsStr = labels != null ? labels.toString() : "{}";
+        if (prefs != null) {
+            prefs.edit()
+                .putString("local_quality_songs", rulesStr)
+                .putString("local_quality_song_labels", labelsStr)
+                .commit();
+        }
+        if (api != null) {
+            try {
+                api.get("/api/config/set?key=local_quality_songs&value=" + java.net.URLEncoder.encode(rulesStr, "UTF-8"), null);
+                api.get("/api/config/set?key=local_quality_song_labels&value=" + java.net.URLEncoder.encode(labelsStr, "UTF-8"), null);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private String getSongQualityPref(String groupKey) {
+        if (groupKey == null || groupKey.isEmpty()) return "";
+        JSONObject rules = getPerSongQualityRulesJson();
+        String r = rules.optString(groupKey, "");
+        if ("highest".equalsIgnoreCase(r)) return "highest";
+        if ("lowest".equalsIgnoreCase(r)) return "lowest";
+        return "";
+    }
+
+    private void setSongQualityPref(String groupKey, String songLabel, String rule) {
+        if (groupKey == null || groupKey.isEmpty()) return;
+        JSONObject rules = getPerSongQualityRulesJson();
+        JSONObject labels = getPerSongQualityLabelsJson();
+        try {
+            if ("highest".equalsIgnoreCase(rule) || "lowest".equalsIgnoreCase(rule)) {
+                rules.put(groupKey, rule.toLowerCase());
+                if (songLabel != null && !songLabel.isEmpty()) {
+                    labels.put(groupKey, songLabel);
+                }
+            } else {
+                rules.remove(groupKey);
+                labels.remove(groupKey);
+            }
+        } catch (Exception ignored) {}
+        savePerSongQualityRulesJson(rules, labels);
+    }
+
+    private void removeSongQualityPref(String groupKey) {
+        if (groupKey == null || groupKey.isEmpty()) return;
+        JSONObject rules = getPerSongQualityRulesJson();
+        JSONObject labels = getPerSongQualityLabelsJson();
+        rules.remove(groupKey);
+        labels.remove(groupKey);
+        savePerSongQualityRulesJson(rules, labels);
+    }
+
+    private void clearAllSongQualityPrefs() {
+        savePerSongQualityRulesJson(new JSONObject(), new JSONObject());
+    }
+
+    private void syncQualityPrefsFromServer() {
+        if (api == null) return;
+        api.get("/api/config", new ApiClient.Callback() {
+            @Override
+            public void onSuccess(final String response) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            JSONObject cfg = new JSONObject(response);
+                            if (cfg.has("local_quality_global")) {
+                                String g = cfg.optString("local_quality_global", "");
+                                if ("highest".equalsIgnoreCase(g) || "lowest".equalsIgnoreCase(g) || "ask".equalsIgnoreCase(g)) {
+                                    if (prefs != null) prefs.edit().putString("local_quality_global", g.toLowerCase()).commit();
+                                }
+                            }
+                            if (cfg.has("local_quality_songs")) {
+                                Object rawSongs = cfg.opt("local_quality_songs");
+                                JSONObject parsedRules = null;
+                                if (rawSongs instanceof JSONObject) {
+                                    parsedRules = (JSONObject) rawSongs;
+                                } else if (rawSongs instanceof String && ((String) rawSongs).trim().startsWith("{")) {
+                                    parsedRules = new JSONObject(((String) rawSongs).trim());
+                                }
+                                if (parsedRules != null && prefs != null) {
+                                    prefs.edit().putString("local_quality_songs", parsedRules.toString()).commit();
+                                }
+                            }
+                            if (cfg.has("local_quality_song_labels")) {
+                                Object rawLabels = cfg.opt("local_quality_song_labels");
+                                JSONObject parsedLabels = null;
+                                if (rawLabels instanceof JSONObject) {
+                                    parsedLabels = (JSONObject) rawLabels;
+                                } else if (rawLabels instanceof String && ((String) rawLabels).trim().startsWith("{")) {
+                                    parsedLabels = new JSONObject(((String) rawLabels).trim());
+                                }
+                                if (parsedLabels != null && prefs != null) {
+                                    prefs.edit().putString("local_quality_song_labels", parsedLabels.toString()).commit();
+                                }
+                            }
+                            updateLocalQualitySettingsUi();
+                        } catch (Exception ignored) {}
+                    }
+                });
+            }
+            @Override
+            public void onError(String error) {}
+        });
+    }
+
+    private String formatQualityRuleLabel(String rule) {
+        if ("highest".equalsIgnoreCase(rule)) return "Always Highest Quality";
+        if ("lowest".equalsIgnoreCase(rule)) return "Always Lowest Quality";
+        return "Always Ask (Popup)";
+    }
+
+    private void updateLocalQualitySettingsUi() {
+        String globalRule = getGlobalQualityPref();
+        if (btnLocalQualityDefault != null) {
+            btnLocalQualityDefault.setText(formatQualityRuleLabel(globalRule));
+        }
+        JSONObject rules = getPerSongQualityRulesJson();
+        int count = rules.length();
+        if (localQualitySongsSummary != null) {
+            localQualitySongsSummary.setText(count == 0
+                ? "Per-Song Saved Quality Rules: None"
+                : ("Per-Song Saved Quality Rules: " + count + (count == 1 ? " song" : " songs")));
+        }
+        if (btnLocalQualityManageSongs != null) {
+            btnLocalQualityManageSongs.setText(count == 0 ? "Manage Song Rules" : ("Manage (" + count + ")"));
+        }
+    }
+
+    private void showManagePerSongQualityRulesDialog() {
+        final JSONObject rules = getPerSongQualityRulesJson();
+        final JSONObject labels = getPerSongQualityLabelsJson();
+        final java.util.ArrayList<String> keys = new java.util.ArrayList<String>();
+        final java.util.ArrayList<String> displayItems = new java.util.ArrayList<String>();
+
+        java.util.Iterator<?> it = rules.keys();
+        while (it.hasNext()) {
+            String k = String.valueOf(it.next());
+            String r = rules.optString(k, "");
+            if (r == null || r.isEmpty()) continue;
+            String lbl = labels.optString(k, "");
+            if (lbl == null || lbl.isEmpty()) {
+                lbl = k.replace("|||", " — ");
+            }
+            String ruleTag = "highest".equalsIgnoreCase(r) ? "Always Highest" : "Always Lowest";
+            keys.add(k);
+            displayItems.add(lbl + "  [" + ruleTag + "]");
+        }
+
+        if (keys.isEmpty()) {
+            new AlertDialog.Builder(MainActivity.this)
+                .setTitle("Per-Song Quality Rules")
+                .setMessage("No per-song audio quality rules saved yet.\n\nTap Play (or long-press Play) on any multi-quality song in Local Music to save a rule for that song.")
+                .setPositiveButton("OK", null)
+                .show();
+            return;
+        }
+
+        String[] itemsArr = displayItems.toArray(new String[0]);
+        new AlertDialog.Builder(MainActivity.this)
+            .setTitle("Per-Song Quality Rules (Tap a song to change)")
+            .setItems(itemsArr, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    final String selectedKey = keys.get(which);
+                    final String selectedLabel = labels.optString(selectedKey, selectedKey.replace("|||", " — "));
+                    String[] opts = new String[]{
+                        "Always Play Highest Quality",
+                        "Always Play Lowest Quality",
+                        "Remove Rule (Use All-Songs Default / Ask)"
+                    };
+                    new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(selectedLabel)
+                        .setItems(opts, new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d2, int optIdx) {
+                                if (optIdx == 0) {
+                                    setSongQualityPref(selectedKey, selectedLabel, "highest");
+                                    showToast("Set Highest Quality for " + selectedLabel, true);
+                                } else if (optIdx == 1) {
+                                    setSongQualityPref(selectedKey, selectedLabel, "lowest");
+                                    showToast("Set Lowest Quality for " + selectedLabel, true);
+                                } else {
+                                    removeSongQualityPref(selectedKey);
+                                    showToast("Removed custom rule for " + selectedLabel, true);
+                                }
+                                updateLocalQualitySettingsUi();
+                                if (tabLocalMusic != null && tabLocalMusic.getVisibility() == View.VISIBLE && currentLocalSubTab == 0) {
+                                    loadLocalSongs(currentLocalCommittedQuery, null);
+                                }
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+                }
+            })
+            .setNeutralButton("Clear All Song Rules", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    clearAllSongQualityPrefs();
+                    updateLocalQualitySettingsUi();
+                    showToast("Cleared all per-song quality rules", true);
+                    if (tabLocalMusic != null && tabLocalMusic.getVisibility() == View.VISIBLE && currentLocalSubTab == 0) {
+                        loadLocalSongs(currentLocalCommittedQuery, null);
+                    }
+                }
+            })
+            .setNegativeButton("Close", null)
+            .show();
+    }
+
+    private void executeVariantAction(JSONObject variant, JSONObject parentGroup, boolean isQueueAction, Button triggerBtn) {
+        if (variant == null) return;
+        String fp = variant.optString("file_path", "");
+        String title = variant.optString("title", parentGroup != null ? parentGroup.optString("title", "Untitled") : "Untitled");
+        String artist = variant.optString("artist", parentGroup != null ? parentGroup.optString("artist", "Unknown Artist") : "Unknown Artist");
+        String album = variant.optString("album", parentGroup != null ? parentGroup.optString("album", "") : "");
+        boolean hasArt = variant.optBoolean("has_art", parentGroup != null && parentGroup.optBoolean("has_art", false));
+        String shortQ = variant.optString("short_quality", "");
+        if (isQueueAction) {
+            queueLocalSong(fp, title + (shortQ.isEmpty() ? "" : " (" + shortQ + ")"), triggerBtn);
+        } else {
+            playLocalSong(fp, title, artist, album, hasArt, shortQ, triggerBtn);
+        }
+    }
+
+    private void handleLocalSongAction(final JSONObject songObj, final boolean isQueueAction, final boolean forcePopup, final Button triggerBtn) {
+        if (songObj == null) return;
+        JSONArray variants = songObj.optJSONArray("variants");
+        int count = variants != null ? variants.length() : 0;
+        String groupKey = songObj.optString("group_key", "");
+
+        if (count <= 1 && !forcePopup) {
+            if (count == 1) {
+                executeVariantAction(variants.optJSONObject(0), songObj, isQueueAction, triggerBtn);
+            } else {
+                String fp = songObj.optString("file_path", "");
+                String title = songObj.optString("title", songObj.optString("file_name", "Untitled"));
+                String artist = songObj.optString("artist", "Unknown Artist");
+                String album = songObj.optString("album", "");
+                boolean hasArt = songObj.optBoolean("has_art", false);
+                if (isQueueAction) {
+                    queueLocalSong(fp, title, triggerBtn);
+                } else {
+                    playLocalSong(fp, title, artist, album, hasArt, songObj.optString("quality_summary", ""), triggerBtn);
+                }
+            }
+            return;
+        }
+
+        if (!forcePopup) {
+            String songRule = getSongQualityPref(groupKey);
+            String effectiveRule = !songRule.isEmpty() ? songRule : getGlobalQualityPref();
+            if ("highest".equalsIgnoreCase(effectiveRule) && count >= 1) {
+                executeVariantAction(variants.optJSONObject(0), songObj, isQueueAction, triggerBtn);
+                return;
+            } else if ("lowest".equalsIgnoreCase(effectiveRule) && count >= 1) {
+                executeVariantAction(variants.optJSONObject(count - 1), songObj, isQueueAction, triggerBtn);
+                return;
+            }
+        }
+
+        showAudioQualityPopup(songObj, isQueueAction, triggerBtn);
+    }
+
+    private void showAudioQualityPopup(final JSONObject songObj, final boolean isQueueAction, final Button triggerBtn) {
+        if (songObj == null) return;
+        JSONArray variants = songObj.optJSONArray("variants");
+        if (variants == null || variants.length() == 0) {
+            JSONObject single = new JSONObject();
+            try {
+                single.put("file_path", songObj.optString("file_path", ""));
+                single.put("title", songObj.optString("title", "Untitled"));
+                single.put("artist", songObj.optString("artist", "Unknown Artist"));
+                single.put("album", songObj.optString("album", ""));
+                single.put("has_art", songObj.optBoolean("has_art", false));
+                single.put("quality_label", songObj.optString("quality_summary", "Standard Audio"));
+                single.put("short_quality", songObj.optString("quality_summary", ""));
+            } catch (Exception ignored) {}
+            variants = new JSONArray();
+            variants.put(single);
+        }
+
+        final String groupKey = songObj.optString("group_key", "");
+        final String title = songObj.optString("title", songObj.optString("file_name", "Untitled"));
+        final String artist = songObj.optString("artist", "Unknown Artist");
+        final String songDisplayLabel = title + " — " + artist;
+        final String existingSongRule = getSongQualityPref(groupKey);
+        final String existingGlobalRule = getGlobalQualityPref();
+
+        ScrollView scroll = new ScrollView(MainActivity.this);
+        LinearLayout root = new LinearLayout(MainActivity.this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(22, 16, 22, 16);
+        scroll.addView(root);
+
+        TextView tvHeader = new TextView(MainActivity.this);
+        tvHeader.setText(title + "  •  " + artist);
+        tvHeader.setTextSize(15);
+        tvHeader.setTypeface(null, Typeface.BOLD);
+        tvHeader.setTextColor(0xFF00d4ff);
+        tvHeader.setPadding(0, 0, 0, 10);
+        root.addView(tvHeader);
+
+        TextView tvPrompt = new TextView(MainActivity.this);
+        tvPrompt.setText(isQueueAction
+            ? "Select which audio quality version to add to queue:"
+            : "Select which audio quality version to play:");
+        tvPrompt.setTextSize(13);
+        tvPrompt.setPadding(0, 0, 0, 8);
+        root.addView(tvPrompt);
+
+        final CheckBox cbSongHighest = new CheckBox(MainActivity.this);
+        cbSongHighest.setText("Always play this song in the highest quality");
+        cbSongHighest.setTextSize(13);
+        cbSongHighest.setChecked("highest".equalsIgnoreCase(existingSongRule));
+        root.addView(cbSongHighest);
+
+        final CheckBox cbSongLowest = new CheckBox(MainActivity.this);
+        cbSongLowest.setText("Always play this song in the lowest quality");
+        cbSongLowest.setTextSize(13);
+        cbSongLowest.setChecked("lowest".equalsIgnoreCase(existingSongRule));
+        root.addView(cbSongLowest);
+
+        final CheckBox cbAllHighest = new CheckBox(MainActivity.this);
+        cbAllHighest.setText("Always play all songs in highest quality");
+        cbAllHighest.setTextSize(13);
+        cbAllHighest.setChecked("highest".equalsIgnoreCase(existingGlobalRule));
+        root.addView(cbAllHighest);
+
+        final CheckBox cbAllLowest = new CheckBox(MainActivity.this);
+        cbAllLowest.setText("Always play all songs in lowest quality");
+        cbAllLowest.setTextSize(13);
+        cbAllLowest.setChecked("lowest".equalsIgnoreCase(existingGlobalRule));
+        root.addView(cbAllLowest);
+
+        cbSongHighest.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (isChecked && cbSongLowest.isChecked()) {
+                    cbSongLowest.setChecked(false);
+                }
+            }
+        });
+        cbSongLowest.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (isChecked && cbSongHighest.isChecked()) {
+                    cbSongHighest.setChecked(false);
+                }
+            }
+        });
+        cbAllHighest.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (isChecked && cbAllLowest.isChecked()) {
+                    cbAllLowest.setChecked(false);
+                }
+            }
+        });
+        cbAllLowest.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (isChecked && cbAllHighest.isChecked()) {
+                    cbAllHighest.setChecked(false);
+                }
+            }
+        });
+
+        LinearLayout variantsBox = new LinearLayout(MainActivity.this);
+        variantsBox.setOrientation(LinearLayout.VERTICAL);
+        variantsBox.setPadding(0, 12, 0, 4);
+        root.addView(variantsBox);
+
+        final AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
+            .setTitle("What audio quality do you want?")
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .create();
+
+        final int totalVariants = variants.length();
+        final JSONArray finalVariants = variants;
+        for (int i = 0; i < totalVariants; i++) {
+            final JSONObject vObj = finalVariants.optJSONObject(i);
+            if (vObj == null) continue;
+            String qLabel = vObj.optString("quality_label", vObj.optString("short_quality", "Audio File"));
+            String rankTag = "";
+            if (totalVariants > 1) {
+                if (i == 0) rankTag = "  [Highest]";
+                else if (i == totalVariants - 1) rankTag = "  [Lowest]";
+            }
+            Button qBtn = new Button(MainActivity.this);
+            qBtn.setText((isQueueAction ? "+ Queue: " : "Play: ") + qLabel + rankTag);
+            styleDynamicButton(qBtn);
+            qBtn.setPadding(16, 14, 16, 14);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.FILL_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            blp.setMargins(0, 0, 0, 8);
+            qBtn.setLayoutParams(blp);
+
+            qBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    boolean rulesChanged = false;
+                    if (!groupKey.isEmpty()) {
+                        if (cbSongHighest.isChecked()) {
+                            setSongQualityPref(groupKey, songDisplayLabel, "highest");
+                            rulesChanged = true;
+                        } else if (cbSongLowest.isChecked()) {
+                            setSongQualityPref(groupKey, songDisplayLabel, "lowest");
+                            rulesChanged = true;
+                        } else if (!existingSongRule.isEmpty()) {
+                            removeSongQualityPref(groupKey);
+                            rulesChanged = true;
+                        }
+                    }
+
+                    if (cbAllHighest.isChecked()) {
+                        setGlobalQualityPref("highest");
+                        rulesChanged = true;
+                    } else if (cbAllLowest.isChecked()) {
+                        setGlobalQualityPref("lowest");
+                        rulesChanged = true;
+                    } else if (!"ask".equalsIgnoreCase(existingGlobalRule)) {
+                        setGlobalQualityPref("ask");
+                        rulesChanged = true;
+                    }
+
+                    updateLocalQualitySettingsUi();
+                    dialog.dismiss();
+                    executeVariantAction(vObj, songObj, isQueueAction, triggerBtn);
+                    if (rulesChanged && currentLocalSubTab == 0) {
+                        loadLocalSongs(currentLocalCommittedQuery, null);
+                    }
+                }
+            });
+            variantsBox.addView(qBtn);
+        }
+
+        dialog.show();
+    }
+
+    // =========================================================================
     // LOCAL MUSIC MANAGEMENT & PYMUSICINDEXER BRIDGE
     // =========================================================================
 
@@ -5698,11 +6608,39 @@ public class MainActivity extends Activity {
         if (localScreenLibrary != null) localScreenLibrary.setVisibility(screenId == 4 ? View.VISIBLE : View.GONE);
     }
 
+    private void executeLocalSearch(final Button triggerBtn) {
+        String q = localSearchInput != null ? localSearchInput.getText().toString().trim() : "";
+        currentLocalCommittedQuery = q;
+        currentLocalSongsOffset = 0;
+        currentLocalArtistsOffset = 0;
+        currentLocalAlbumsOffset = 0;
+        currentLocalUnindexedOffset = 0;
+        if (!q.isEmpty()) {
+            currentLocalFilterArtist = null;
+            currentLocalFilterAlbum = null;
+            currentLocalFilterAlbumArtist = null;
+        }
+        if (currentLocalSubTab == 1) {
+            loadLocalArtists(triggerBtn);
+        } else if (currentLocalSubTab == 2) {
+            loadLocalAlbums(triggerBtn);
+        } else if (currentLocalSubTab == 4) {
+            loadLocalUnindexed(q, triggerBtn);
+        } else if (currentLocalSubTab == 3) {
+            switchLocalLibrarySubTab(0, triggerBtn);
+        } else {
+            loadLocalSongs(q, triggerBtn);
+        }
+    }
+
     private void refreshLocalMusicState() {
         if (api == null) return;
+        final Button tabBtn = (tabButtons != null && tabButtons.length > TAB_LOCAL_MUSIC) ? tabButtons[TAB_LOCAL_MUSIC] : null;
+        if (tabBtn != null) startButtonSpinner(tabBtn);
         api.get("/api/indexer/status", new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (tabBtn != null) stopButtonSpinner(tabBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -5711,7 +6649,6 @@ public class MainActivity extends Activity {
                             boolean isScanning = json.optBoolean("is_scanning", false);
                             boolean isFingerprinting = json.optBoolean("is_fingerprinting", false);
                             boolean hasFolders = json.optBoolean("has_configured_folders", false);
-                            int incCount = json.optInt("incomplete_count", 0);
                             JSONObject player = json.optJSONObject("player_status");
                             updateLocalPlayerUi(player);
 
@@ -5720,15 +6657,15 @@ public class MainActivity extends Activity {
                                 startLocalIndexingPoll();
                             } else if (isFingerprinting) {
                                 showLocalScreen(3);
-                                switchReviewTab(currentReviewTab);
-                                startFingerprintActionPoll("VLC Fingerprint");
+                                switchReviewTab(currentReviewTab, null);
+                                startFingerprintActionPoll("VLC Verify & Album Art");
                             } else if (!hasFolders) {
                                 showLocalScreen(1);
-                                loadLocalFolderBrowser("");
+                                loadLocalFolderBrowser("", null);
                                 loadConfiguredFolders();
                             } else {
                                 showLocalScreen(4);
-                                switchLocalLibrarySubTab(currentLocalSubTab);
+                                switchLocalLibrarySubTab(currentLocalSubTab, null);
                             }
                         } catch (Exception e) {}
                     }
@@ -5736,19 +6673,22 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (tabBtn != null) stopButtonSpinner(tabBtn);
                 showToast("Could not reach local music service", false);
             }
         });
     }
 
-    private void loadLocalFolderBrowser(final String path) {
+    private void loadLocalFolderBrowser(final String path, final Button triggerBtn) {
         if (api == null) return;
         currentBrowsedPath = path;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         String encoded = "";
         try { encoded = java.net.URLEncoder.encode(path, "UTF-8"); } catch (Exception e) {}
         api.get("/api/indexer/browse?path=" + encoded, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -5768,7 +6708,7 @@ public class MainActivity extends Activity {
                                 btnLocalFolderUp.setOnClickListener(new View.OnClickListener() {
                                     @Override
                                     public void onClick(View v) {
-                                        loadLocalFolderBrowser(parent != null ? parent : "");
+                                        loadLocalFolderBrowser(parent != null ? parent : "", (Button) v);
                                     }
                                 });
                             }
@@ -5779,7 +6719,7 @@ public class MainActivity extends Activity {
                                 if (folders != null && folders.length() > 0) {
                                     for (int i = 0; i < folders.length(); i++) {
                                         final String name = folders.getString(i);
-                                        Button itemBtn = new Button(MainActivity.this);
+                                        final Button itemBtn = new Button(MainActivity.this);
                                         itemBtn.setText(isDrives ? ("[Drive] " + name) : ("[Folder] " + name));
                                         styleDynamicButton(itemBtn);
                                         itemBtn.setGravity(android.view.Gravity.LEFT | android.view.Gravity.CENTER_VERTICAL);
@@ -5793,7 +6733,7 @@ public class MainActivity extends Activity {
                                             @Override
                                             public void onClick(View v) {
                                                 String nextPath = isDrives ? name : (cur.endsWith("\\") ? cur + name : cur + "\\" + name);
-                                                loadLocalFolderBrowser(nextPath);
+                                                loadLocalFolderBrowser(nextPath, itemBtn);
                                             }
                                         });
                                         localBrowserItemsContainer.addView(itemBtn);
@@ -5812,6 +6752,7 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to browse: " + error, false);
             }
         });
@@ -5866,7 +6807,7 @@ public class MainActivity extends Activity {
             tv.setLayoutParams(tvLp);
             row.addView(tv);
 
-            Button btnRemove = new Button(this);
+            final Button btnRemove = new Button(this);
             btnRemove.setText("✕ Remove");
             btnRemove.setTextColor(0xFFff5252);
             btnRemove.setTextSize(11);
@@ -5875,7 +6816,7 @@ public class MainActivity extends Activity {
             btnRemove.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    removeConfiguredFolder(folderPath);
+                    removeConfiguredFolder(folderPath, btnRemove);
                 }
             });
             row.addView(btnRemove);
@@ -5884,13 +6825,15 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void addConfiguredFolder(final String folder) {
+    private void addConfiguredFolder(final String folder, final Button triggerBtn) {
         if (api == null || folder == null || folder.isEmpty()) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         String encoded = "";
         try { encoded = java.net.URLEncoder.encode(folder, "UTF-8"); } catch (Exception e) {}
         api.get("/api/indexer/folders/add?folder=" + encoded, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -5904,18 +6847,21 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to add: " + error, false);
             }
         });
     }
 
-    private void removeConfiguredFolder(String folder) {
+    private void removeConfiguredFolder(String folder, final Button triggerBtn) {
         if (api == null || folder == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         String encoded = "";
         try { encoded = java.net.URLEncoder.encode(folder, "UTF-8"); } catch (Exception e) {}
         api.get("/api/indexer/folders/remove?folder=" + encoded, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -5929,13 +6875,15 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to remove: " + error, false);
             }
         });
     }
 
-    private void startLocalScanAndShowProgress() {
+    private void startLocalScanAndShowProgress(final Button triggerBtn) {
         if (api == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         showLocalScreen(2);
         if (localIdxBar != null) localIdxBar.setProgress(0);
         if (localIdxPercent != null) localIdxPercent.setText("0%");
@@ -5945,10 +6893,12 @@ public class MainActivity extends Activity {
         api.get("/api/indexer/scan", new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 startLocalIndexingPoll();
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to start scan: " + error, false);
             }
         });
@@ -5981,7 +6931,7 @@ public class MainActivity extends Activity {
                                 if (localIdxPercent != null) localIdxPercent.setText(pct + "%");
                                 if (localIdxFile != null) localIdxFile.setText(curr.isEmpty() ? "Indexing..." : "Scanning: " + curr);
                                 if (localIdxCount != null) {
-                                    localIdxCount.setText("Songs indexed: " + total + " | Needing FP: " + inc + " | Unindexed: " + unindexed);
+                                    localIdxCount.setText("Songs indexed: " + total + " | Needing Verify/Art: " + inc + " | Unindexed: " + unindexed);
                                 }
 
                                 if (isScanning) {
@@ -5991,14 +6941,16 @@ public class MainActivity extends Activity {
                                     showToast("Indexing complete! " + total + " songs indexed.", true);
                                     if (inc > 0 || unindexed > 0) {
                                         showLocalScreen(3);
+                                        currentReviewOffset = 0;
+                                        currentReviewUnindexedOffset = 0;
                                         if (inc > 0) {
-                                            switchReviewTab(0);
+                                            switchReviewTab(0, null);
                                         } else {
-                                            switchReviewTab(1);
+                                            switchReviewTab(1, null);
                                         }
                                     } else {
                                         showLocalScreen(4);
-                                        switchLocalLibrarySubTab(currentLocalSubTab);
+                                        switchLocalLibrarySubTab(currentLocalSubTab, null);
                                     }
                                 }
                             } catch (Exception e) {}
@@ -6021,7 +6973,34 @@ public class MainActivity extends Activity {
         handler.post(pollLocalIndexingRunnable);
     }
 
-    private void switchReviewTab(int tab) {
+    private void updateReviewFilterButtonsUi() {
+        int f = currentReviewFilter;
+        if (btnLocalFilterFailed != null) {
+            btnLocalFilterFailed.setTextColor(f == 2 ? 0xFFffa726 : 0xFF8892b0);
+            btnLocalFilterFailed.setBackgroundColor(f == 2 ? 0xFF3a2810 : 0xFF111827);
+        }
+        if (btnLocalFilterMissingArt != null) {
+            btnLocalFilterMissingArt.setTextColor(f == 3 ? 0xFF00d4ff : 0xFF8892b0);
+            btnLocalFilterMissingArt.setBackgroundColor(f == 3 ? 0xFF133854 : 0xFF111827);
+        }
+        if (btnLocalFilterWorked != null) {
+            btnLocalFilterWorked.setTextColor(f == 1 ? 0xFF00ffaa : 0xFF8892b0);
+            btnLocalFilterWorked.setBackgroundColor(f == 1 ? 0xFF102d20 : 0xFF111827);
+        }
+        if (btnLocalFilterAll != null) {
+            btnLocalFilterAll.setTextColor(f == 0 ? 0xFF00d4ff : 0xFF8892b0);
+            btnLocalFilterAll.setBackgroundColor(f == 0 ? 0xFF1a1f36 : 0xFF111827);
+        }
+    }
+
+    private String getReviewFilterApiValue(int filter) {
+        if (filter == 3) return "missing_art";
+        if (filter == 1) return "worked";
+        if (filter == 0) return "all";
+        return "failed";
+    }
+
+    private void switchReviewTab(int tab, Button triggerBtn) {
         currentReviewTab = tab;
         if (btnLocalReviewIncomplete != null) {
             btnLocalReviewIncomplete.setTextColor(tab == 0 ? 0xFF00d4ff : 0xFF8892b0);
@@ -6032,12 +7011,12 @@ public class MainActivity extends Activity {
             btnLocalReviewUnindexed.setBackgroundColor(tab == 1 ? 0xFF1a1f36 : 0xFF111827);
         }
         if (localFpTitle != null) {
-            localFpTitle.setText(tab == 0 ? "Songs Needing Metadata / Fingerprinting" : "Unindexed & Failed Files");
+            localFpTitle.setText(tab == 0 ? "VLC Metadata Verification & Missing Album Art" : "Unindexed & Failed Files");
         }
         if (localFpSubtitle != null) {
             localFpSubtitle.setText(tab == 0
-                ? "Review songs split into worked (enriched) and needing attention."
-                : "Files that could not be indexed (non-audio, unsupported format, or corrupt).");
+                ? "Verify missing tags via VLC + online lookup, download missing album covers, and save directly to audio files (50 per page)."
+                : "Files that could not be indexed (non-audio, unsupported format, or corrupt) — 50 per page.");
         }
         if (localFpStatsContainer != null) {
             localFpStatsContainer.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
@@ -6048,36 +7027,78 @@ public class MainActivity extends Activity {
         if (localFpFilterContainer != null) {
             localFpFilterContainer.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
         }
+        if (localFpLiveCard != null && tab != 0 && !isLocalFpPolling) {
+            localFpLiveCard.setVisibility(View.GONE);
+        }
+        updateReviewFilterButtonsUi();
         if (tab == 0) {
-            loadIncompleteSongs();
+            loadIncompleteSongs(triggerBtn);
         } else {
-            loadUnindexedFiles(localFpItemsContainer, "");
+            loadUnindexedFiles(localFpItemsContainer, "", currentReviewUnindexedOffset, true, triggerBtn);
         }
     }
 
-    private void switchReviewFilter(int filter) {
+    private void switchReviewFilter(int filter, Button triggerBtn) {
         currentReviewFilter = filter;
-        if (btnLocalFilterAll != null) {
-            btnLocalFilterAll.setTextColor(filter == 0 ? 0xFF00d4ff : 0xFF8892b0);
-            btnLocalFilterAll.setBackgroundColor(filter == 0 ? 0xFF1a1f36 : 0xFF111827);
-        }
-        if (btnLocalFilterWorked != null) {
-            btnLocalFilterWorked.setTextColor(filter == 1 ? 0xFF00ffaa : 0xFF8892b0);
-            btnLocalFilterWorked.setBackgroundColor(filter == 1 ? 0xFF102d20 : 0xFF111827);
-        }
-        if (btnLocalFilterFailed != null) {
-            btnLocalFilterFailed.setTextColor(filter == 2 ? 0xFFffa726 : 0xFF8892b0);
-            btnLocalFilterFailed.setBackgroundColor(filter == 2 ? 0xFF3a2810 : 0xFF111827);
-        }
-        renderReviewSplitList();
+        currentReviewOffset = 0;
+        updateReviewFilterButtonsUi();
+        loadIncompleteSongs(triggerBtn);
     }
 
-    private void loadLocalUnindexed(String query) {
-        loadUnindexedFiles(localLibraryItemsContainer, query);
+    private void addPaginationRow(
+        LinearLayout container,
+        final int totalItems,
+        final int offset,
+        final int limit,
+        final int pageCount,
+        final View.OnClickListener onPrev,
+        final View.OnClickListener onNext
+    ) {
+        if (container == null || (totalItems <= limit && offset <= 0)) return;
+        LinearLayout pageRow = new LinearLayout(MainActivity.this);
+        pageRow.setOrientation(LinearLayout.HORIZONTAL);
+        pageRow.setPadding(10, 6, 10, 12);
+        pageRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        Button prevBtn = new Button(MainActivity.this);
+        prevBtn.setText("< Prev " + limit);
+        styleDynamicButton(prevBtn);
+        prevBtn.setEnabled(offset > 0);
+        prevBtn.setOnClickListener(onPrev);
+        pageRow.addView(prevBtn);
+
+        int startNum = totalItems > 0 ? (offset + 1) : 0;
+        int endNum = Math.min(offset + pageCount, totalItems > 0 ? totalItems : offset + pageCount);
+        TextView pageInfo = new TextView(MainActivity.this);
+        pageInfo.setText("Showing " + startNum + " - " + endNum + " of " + totalItems);
+        pageInfo.setTextColor(0xFF8892b0);
+        pageInfo.setTextSize(14);
+        pageInfo.setGravity(android.view.Gravity.CENTER);
+        pageInfo.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        pageRow.addView(pageInfo);
+
+        Button nextBtn = new Button(MainActivity.this);
+        nextBtn.setText("Next " + limit + " >");
+        styleDynamicButton(nextBtn);
+        nextBtn.setEnabled(offset + limit < totalItems);
+        nextBtn.setOnClickListener(onNext);
+        pageRow.addView(nextBtn);
+        container.addView(pageRow);
     }
 
-    private void loadUnindexedFiles(final LinearLayout targetContainer, final String filterQuery) {
+    private void loadLocalUnindexed(String query, Button triggerBtn) {
+        loadUnindexedFiles(localLibraryItemsContainer, query, currentLocalUnindexedOffset, false, triggerBtn);
+    }
+
+    private void loadUnindexedFiles(
+        final LinearLayout targetContainer,
+        final String filterQuery,
+        final int offset,
+        final boolean isReviewScreen,
+        final Button triggerBtn
+    ) {
         if (api == null || targetContainer == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         if (targetContainer == localLibraryItemsContainer) {
             localArtLoadGeneration++;
             localSongTitleViews.clear();
@@ -6089,24 +7110,36 @@ public class MainActivity extends Activity {
         loading.setPadding(15, 20, 15, 20);
         targetContainer.addView(loading);
 
-        api.get("/api/indexer/unindexed", new ApiClient.Callback() {
+        StringBuilder ep = new StringBuilder("/api/indexer/unindexed?limit=50&offset=" + Math.max(0, offset));
+        try {
+            if (filterQuery != null && !filterQuery.trim().isEmpty()) {
+                ep.append("&q=").append(java.net.URLEncoder.encode(filterQuery.trim(), "UTF-8"));
+            }
+        } catch (Exception ignored) {}
+
+        api.get(ep.toString(), new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             JSONObject json = new JSONObject(response);
                             JSONArray files = json.optJSONArray("unindexed");
-                            renderUnindexedList(files, targetContainer, filterQuery);
+                            int total = json.optInt("total", files != null ? files.length() : 0);
+                            int respOffset = json.optInt("offset", offset);
+                            int respLimit = json.optInt("limit", 50);
+                            renderUnindexedList(files, total, respOffset, respLimit, targetContainer, filterQuery, isReviewScreen);
                         } catch (Exception e) {
-                            renderUnindexedList(null, targetContainer, filterQuery);
+                            renderUnindexedList(null, 0, 0, 50, targetContainer, filterQuery, isReviewScreen);
                         }
                     }
                 });
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -6122,7 +7155,15 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void renderUnindexedList(JSONArray files, LinearLayout targetContainer, String query) {
+    private void renderUnindexedList(
+        JSONArray files,
+        final int totalFiles,
+        final int offset,
+        final int limit,
+        final LinearLayout targetContainer,
+        final String query,
+        final boolean isReviewScreen
+    ) {
         if (targetContainer == null) return;
         if (targetContainer == localLibraryItemsContainer) {
             localArtLoadGeneration++;
@@ -6132,16 +7173,42 @@ public class MainActivity extends Activity {
 
         if (files == null || files.length() == 0) {
             TextView none = new TextView(this);
-            none.setText("No unindexed files found. All files were successfully processed!");
-            none.setTextColor(0xFF00ffaa);
+            String q = query != null ? query.trim() : "";
+            none.setText(q.isEmpty()
+                ? "No unindexed files found. All files were successfully processed!"
+                : ("No unindexed files matched '" + q + "'."));
+            none.setTextColor(q.isEmpty() ? 0xFF00ffaa : 0xFF8892b0);
             none.setTextSize(14);
             none.setPadding(15, 20, 15, 20);
             targetContainer.addView(none);
             return;
         }
 
-        String q = query != null ? query.trim().toLowerCase() : "";
-        int shownCount = 0;
+        addPaginationRow(
+            targetContainer,
+            totalFiles,
+            offset,
+            limit,
+            files.length(),
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    int nextOff = Math.max(0, offset - limit);
+                    if (isReviewScreen) currentReviewUnindexedOffset = nextOff;
+                    else currentLocalUnindexedOffset = nextOff;
+                    loadUnindexedFiles(targetContainer, query, nextOff, isReviewScreen, (Button) v);
+                }
+            },
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    int nextOff = offset + limit;
+                    if (isReviewScreen) currentReviewUnindexedOffset = nextOff;
+                    else currentLocalUnindexedOffset = nextOff;
+                    loadUnindexedFiles(targetContainer, query, nextOff, isReviewScreen, (Button) v);
+                }
+            }
+        );
 
         for (int i = 0; i < files.length(); i++) {
             JSONObject u = files.optJSONObject(i);
@@ -6153,13 +7220,6 @@ public class MainActivity extends Activity {
             String errorDetails = u.optString("error_details", "");
             String size = u.optString("file_size_human", "");
 
-            if (!q.isEmpty()) {
-                if (!fileName.toLowerCase().contains(q) && !filePath.toLowerCase().contains(q) && !reason.toLowerCase().contains(q)) {
-                    continue;
-                }
-            }
-            shownCount++;
-
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setBackgroundColor(0xFF111827);
@@ -6169,7 +7229,6 @@ public class MainActivity extends Activity {
             clp.setMargins(0, 0, 0, 8);
             card.setLayoutParams(clp);
 
-            // Row 1: File name + Type Badge
             LinearLayout r1 = new LinearLayout(this);
             r1.setOrientation(LinearLayout.HORIZONTAL);
             r1.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -6177,7 +7236,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.FILL_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
             TextView tvName = new TextView(this);
-            tvName.setText(fileName);
+            tvName.setText((offset + i + 1) + ". " + fileName);
             tvName.setTextColor(0xFFffffff);
             tvName.setTextSize(14);
             tvName.setTypeface(null, Typeface.BOLD);
@@ -6198,7 +7257,6 @@ public class MainActivity extends Activity {
             r1.addView(tvBadge);
             card.addView(r1);
 
-            // Row 2: Reason
             TextView tvReason = new TextView(this);
             tvReason.setText("Reason: " + reason);
             tvReason.setTextColor(0xFFffa726);
@@ -6215,7 +7273,6 @@ public class MainActivity extends Activity {
                 card.addView(tvErr);
             }
 
-            // Row 3: Path + Size
             TextView tvPath = new TextView(this);
             String sub = filePath;
             if (!size.isEmpty()) sub += " (" + size + ")";
@@ -6229,158 +7286,147 @@ public class MainActivity extends Activity {
 
             targetContainer.addView(card);
         }
-
-        if (shownCount == 0 && !q.isEmpty()) {
-            TextView noMatch = new TextView(this);
-            noMatch.setText("No unindexed files matched '" + query + "'.");
-            noMatch.setTextColor(0xFF8892b0);
-            noMatch.setPadding(15, 20, 15, 20);
-            targetContainer.addView(noMatch);
-        }
     }
 
-    private void loadIncompleteSongs() {
+    private void loadIncompleteSongs(final Button triggerBtn) {
         if (api == null) return;
-        api.get("/api/indexer/incomplete", new ApiClient.Callback() {
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        String filterParam = getReviewFilterApiValue(currentReviewFilter);
+        String ep = "/api/indexer/incomplete?filter=" + filterParam + "&limit=50&offset=" + Math.max(0, currentReviewOffset);
+        api.get(ep, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             JSONObject json = new JSONObject(response);
-                            cachedReviewWorked = json.optJSONArray("worked");
-                            cachedReviewFailed = json.optJSONArray("failed");
-                            if (cachedReviewFailed == null) {
-                                cachedReviewFailed = json.optJSONArray("incomplete");
+                            JSONArray items = json.optJSONArray("items");
+                            if (items == null) {
+                                items = currentReviewFilter == 1 ? json.optJSONArray("worked") : json.optJSONArray("failed");
                             }
 
                             int totalSongs = json.optInt("total_songs", 0);
-                            int needingFp = json.optInt("total_needing_fp", cachedReviewFailed != null ? cachedReviewFailed.length() : 0);
-                            int workedCount = json.optInt("total_worked", cachedReviewWorked != null ? cachedReviewWorked.length() : 0);
-                            int failedCount = json.optInt("total_failed", cachedReviewFailed != null ? cachedReviewFailed.length() : 0);
+                            int workedCount = json.optInt("total_worked", 0);
+                            int failedCount = json.optInt("total_failed", 0);
                             int missingArt = json.optInt("total_missing_art", 0);
+                            int missingTags = json.optInt("total_missing_tags", 0);
                             int unindexedCount = json.optInt("total_unindexed", 0);
+                            int totalFiltered = json.optInt("total_filtered", items != null ? items.length() : 0);
+                            int respOffset = json.optInt("offset", currentReviewOffset);
+                            int respLimit = json.optInt("limit", 50);
+                            currentReviewOffset = respOffset;
 
                             if (localFpStatsText != null) {
-                                localFpStatsText.setText("Total Songs: " + totalSongs + " | Needing FP: " + needingFp + " | Worked: " + workedCount + " | Failed: " + failedCount);
+                                localFpStatsText.setText("Indexed: " + totalSongs + "  |  Needs Fix: " + failedCount + "  |  Complete: " + workedCount);
                             }
                             if (localFpStatsSub != null) {
-                                localFpStatsSub.setText("Missing Artwork: " + missingArt + " | Unindexed Files: " + unindexedCount);
+                                localFpStatsSub.setText("Missing Album Art: " + missingArt + "  |  Missing Tags: " + missingTags + "  |  Unindexed Files: " + unindexedCount);
                             }
 
-                            if (btnLocalFilterAll != null) {
-                                btnLocalFilterAll.setText("All Review (" + (workedCount + failedCount) + ")");
+                            if (btnLocalFilterFailed != null) {
+                                btnLocalFilterFailed.setText("Needs Fix (" + failedCount + ")");
+                            }
+                            if (btnLocalFilterMissingArt != null) {
+                                btnLocalFilterMissingArt.setText("Missing Art (" + missingArt + ")");
                             }
                             if (btnLocalFilterWorked != null) {
-                                btnLocalFilterWorked.setText("Worked (" + workedCount + ")");
+                                btnLocalFilterWorked.setText("Complete (" + workedCount + ")");
                             }
-                            if (btnLocalFilterFailed != null) {
-                                btnLocalFilterFailed.setText("Didn't Work (" + failedCount + ")");
+                            if (btnLocalFilterAll != null) {
+                                btnLocalFilterAll.setText("All (" + totalSongs + ")");
                             }
-
-                            renderReviewSplitList();
+                            updateReviewFilterButtonsUi();
+                            renderReviewPagedList(items, totalFiltered, respOffset, respLimit);
                         } catch (Exception e) {}
                     }
                 });
             }
             @Override
-            public void onError(String error) {}
+            public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
+            }
         });
     }
 
-    private void renderReviewSplitList() {
+    private void renderReviewPagedList(JSONArray items, final int totalFiltered, final int offset, final int limit) {
         if (localFpItemsContainer == null) return;
-        localFpItemsContainer.removeAllViews();
+        localArtLoadGeneration++;
+        clearContainerViews(localFpItemsContainer);
 
-        JSONArray worked = cachedReviewWorked;
-        JSONArray failed = cachedReviewFailed;
-
-        int workedLen = worked != null ? worked.length() : 0;
-        int failedLen = failed != null ? failed.length() : 0;
-
-        if (workedLen == 0 && failedLen == 0) {
+        if (items == null || items.length() == 0) {
             TextView none = new TextView(this);
-            none.setText("No incomplete tracks found! All tracks have complete tags and artwork.");
-            none.setTextColor(0xFF00ffaa);
+            if (currentReviewFilter == 3) {
+                none.setText("Every indexed song currently has verified album art!");
+                none.setTextColor(0xFF00ffaa);
+            } else if (currentReviewFilter == 2) {
+                none.setText("All indexed songs have complete metadata tags and verified album art!");
+                none.setTextColor(0xFF00ffaa);
+            } else {
+                none.setText("No songs match this filter.");
+                none.setTextColor(0xFF8892b0);
+            }
             none.setPadding(15, 20, 15, 20);
             localFpItemsContainer.addView(none);
             return;
         }
 
-        // Section 1: Worked / Enriched
-        if (currentReviewFilter == 0 || currentReviewFilter == 1) {
-            if (workedLen > 0) {
-                TextView secWorked = new TextView(this);
-                secWorked.setText("--- WORKED / ENRICHED (" + workedLen + ") ---");
-                secWorked.setTextColor(0xFF00ffaa);
-                secWorked.setTextSize(13);
-                secWorked.setTypeface(null, Typeface.BOLD);
-                secWorked.setBackgroundColor(0xFF102d20);
-                secWorked.setPadding(12, 8, 12, 8);
-                localFpItemsContainer.addView(secWorked);
-
-                for (int i = 0; i < workedLen; i++) {
-                    JSONObject s = worked.optJSONObject(i);
-                    if (s == null) continue;
-                    renderReviewCard(s, true);
+        addPaginationRow(
+            localFpItemsContainer,
+            totalFiltered,
+            offset,
+            limit,
+            items.length(),
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentReviewOffset = Math.max(0, offset - limit);
+                    loadIncompleteSongs((Button) v);
                 }
-            } else if (currentReviewFilter == 1) {
-                TextView emptyW = new TextView(this);
-                emptyW.setText("No tracks have been enriched yet. Run VLC Fingerprint or Fetch Art.");
-                emptyW.setTextColor(0xFF8892b0);
-                emptyW.setPadding(15, 20, 15, 20);
-                localFpItemsContainer.addView(emptyW);
+            },
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentReviewOffset = offset + limit;
+                    loadIncompleteSongs((Button) v);
+                }
             }
-        }
+        );
 
-        // Section 2: Didn't Work / Failed / Incomplete
-        if (currentReviewFilter == 0 || currentReviewFilter == 2) {
-            if (failedLen > 0) {
-                TextView secFailed = new TextView(this);
-                secFailed.setText("--- DID NOT WORK / STILL INCOMPLETE (" + failedLen + ") ---");
-                secFailed.setTextColor(0xFFffa726);
-                secFailed.setTextSize(13);
-                secFailed.setTypeface(null, Typeface.BOLD);
-                secFailed.setBackgroundColor(0xFF3a2810);
-                secFailed.setPadding(12, 8, 12, 8);
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.FILL_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                if (currentReviewFilter == 0 && workedLen > 0) {
-                    slp.setMargins(0, 14, 0, 0);
-                }
-                secFailed.setLayoutParams(slp);
-                localFpItemsContainer.addView(secFailed);
-
-                for (int i = 0; i < failedLen; i++) {
-                    JSONObject s = failed.optJSONObject(i);
-                    if (s == null) continue;
-                    renderReviewCard(s, false);
-                }
-            } else if (currentReviewFilter == 2) {
-                TextView emptyF = new TextView(this);
-                emptyF.setText("Great news! There are no failed tracks.");
-                emptyF.setTextColor(0xFF00ffaa);
-                emptyF.setPadding(15, 20, 15, 20);
-                localFpItemsContainer.addView(emptyF);
-            }
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject s = items.optJSONObject(i);
+            if (s == null) continue;
+            renderReviewCard(s, offset + i);
         }
     }
 
-    private void renderReviewCard(JSONObject s, boolean isWorked) {
+    private void renderReviewCard(JSONObject s, int indexZeroBased) {
+        boolean isWorked = s.optBoolean("worked", false);
+        boolean hasArt = s.optBoolean("has_art", false);
+        String filePath = s.optString("file_path", "");
+        String title = s.optString("title", s.optString("file_name", "Untitled"));
+        String artist = s.optString("artist", "Unknown Artist");
+        String album = s.optString("album", "");
+        String quality = s.optString("quality", "");
+        String status = s.optString("status", "");
+
         LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
         card.setBackgroundColor(0xFF111827);
-        card.setPadding(12, 10, 12, 10);
+        card.setPadding(10, 10, 12, 10);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.FILL_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, 0, 0, 8);
         card.setLayoutParams(lp);
 
-        String title = s.optString("title", s.optString("file_name", "Untitled"));
-        String artist = s.optString("artist", "Unknown Artist");
-        String album = s.optString("album", "");
-        String status = s.optString("status", "");
+        String artUrl = buildLocalArtUrl(filePath, artist, album, 150, false);
+        addLocalArtView(card, artUrl, hasArt, 78);
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
 
         LinearLayout r1 = new LinearLayout(this);
         r1.setOrientation(LinearLayout.HORIZONTAL);
@@ -6389,7 +7435,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.FILL_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText(title);
+        tvTitle.setText((indexZeroBased + 1) + ". " + title);
         tvTitle.setTextColor(0xFFffffff);
         tvTitle.setTextSize(14);
         tvTitle.setTypeface(null, Typeface.BOLD);
@@ -6399,33 +7445,70 @@ public class MainActivity extends Activity {
         tvTitle.setLayoutParams(nlp);
         r1.addView(tvTitle);
 
+        JSONArray missing = s.optJSONArray("missing_fields_list");
+        boolean missingTags = false;
+        if (missing != null) {
+            for (int m = 0; m < missing.length(); m++) {
+                String mf = missing.optString(m, "");
+                if (!"Album Art".equalsIgnoreCase(mf)) {
+                    missingTags = true;
+                    break;
+                }
+            }
+        }
+
+        String badgeText;
+        int badgeTextColor;
+        int badgeBgColor;
+        if (isWorked) {
+            badgeText = " [COMPLETE] ";
+            badgeTextColor = 0xFF00ffaa;
+            badgeBgColor = 0xFF102d20;
+        } else if (!hasArt && !missingTags) {
+            badgeText = " [NO ALBUM ART] ";
+            badgeTextColor = 0xFF00d4ff;
+            badgeBgColor = 0xFF133854;
+        } else if (!hasArt && missingTags) {
+            badgeText = " [NEEDS TAGS & ART] ";
+            badgeTextColor = 0xFFffa726;
+            badgeBgColor = 0xFF3a2810;
+        } else {
+            badgeText = " [NEEDS TAGS] ";
+            badgeTextColor = 0xFFffa726;
+            badgeBgColor = 0xFF3a2810;
+        }
+
         TextView tvBadge = new TextView(this);
-        tvBadge.setText(isWorked ? " [WORKED] " : " [NEEDS TAGS] ");
-        tvBadge.setTextColor(isWorked ? 0xFF00ffaa : 0xFFffa726);
+        tvBadge.setText(badgeText);
+        tvBadge.setTextColor(badgeTextColor);
         tvBadge.setTextSize(11);
         tvBadge.setTypeface(null, Typeface.BOLD);
-        tvBadge.setBackgroundColor(isWorked ? 0xFF102d20 : 0xFF3a2810);
+        tvBadge.setBackgroundColor(badgeBgColor);
         tvBadge.setPadding(6, 3, 6, 3);
         r1.addView(tvBadge);
-        card.addView(r1);
+        body.addView(r1);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText(artist + (album.isEmpty() ? "" : " - " + album));
+        String subLine = artist;
+        if (!album.isEmpty()) subLine += "  •  " + album;
+        if (!quality.isEmpty()) subLine += "  •  " + quality;
+        tvSub.setText(subLine);
         tvSub.setTextColor(0xFF8892b0);
         tvSub.setTextSize(12);
+        tvSub.setSingleLine(true);
+        tvSub.setEllipsize(TextUtils.TruncateAt.END);
         tvSub.setPadding(0, 2, 0, 0);
-        card.addView(tvSub);
+        body.addView(tvSub);
 
         if (!status.isEmpty()) {
             TextView tvStatus = new TextView(this);
             tvStatus.setText("Status: " + status);
-            tvStatus.setTextColor(isWorked ? 0xFF00d4ff : 0xFF8892b0);
+            tvStatus.setTextColor(isWorked ? 0xFF00ffaa : 0xFF00d4ff);
             tvStatus.setTextSize(11);
             tvStatus.setPadding(0, 2, 0, 0);
-            card.addView(tvStatus);
+            body.addView(tvStatus);
         }
 
-        JSONArray missing = s.optJSONArray("missing_fields_list");
         if (missing != null && missing.length() > 0) {
             StringBuilder sb = new StringBuilder("Missing: ");
             for (int m = 0; m < missing.length(); m++) {
@@ -6437,14 +7520,16 @@ public class MainActivity extends Activity {
             tvMissing.setTextColor(0xFFffa726);
             tvMissing.setTextSize(11);
             tvMissing.setPadding(0, 2, 0, 0);
-            card.addView(tvMissing);
+            body.addView(tvMissing);
         }
 
+        card.addView(body);
         localFpItemsContainer.addView(card);
     }
 
     private boolean isLocalFpPolling = false;
-    private String currentFpActionLabel = "Fingerprinting";
+    private boolean isVerifyButtonSpinning = false;
+    private String currentFpActionLabel = "VLC Verify & Album Art";
     private final Runnable pollLocalFpRunnable = new Runnable() {
         @Override
         public void run() {
@@ -6460,29 +7545,63 @@ public class MainActivity extends Activity {
                                 boolean isFp = json.optBoolean("is_fingerprinting", false);
                                 JSONObject prog = json.optJSONObject("fingerprint_progress");
                                 int pct = prog != null ? prog.optInt("progress_percent", 0) : 0;
-                                int enriched = prog != null ? prog.optInt("enriched_count", 0) : 0;
+                                int curIdx = prog != null ? prog.optInt("current_file_index", 0) : 0;
                                 int totalFiles = prog != null ? prog.optInt("total_files", 0) : 0;
+                                String phase = prog != null ? prog.optString("phase", "") : "";
+                                String stepDetail = prog != null ? prog.optString("step_detail", "") : "";
+                                int tagsFixed = prog != null ? prog.optInt("tags_verified_count", prog.optInt("enriched_count", 0)) : 0;
+                                int artFound = prog != null ? prog.optInt("art_found_count", 0) : 0;
+                                int filesSaved = prog != null ? prog.optInt("tags_saved_count", 0) : 0;
+                                int stillNoArt = prog != null ? prog.optInt("still_missing_art_count", 0) : 0;
 
+                                if (localFpLiveCard != null) {
+                                    localFpLiveCard.setVisibility(View.VISIBLE);
+                                }
+                                if (localFpPhase != null) {
+                                    String countPrefix = totalFiles > 0 ? ("[" + curIdx + " / " + totalFiles + "]  ") : "";
+                                    localFpPhase.setText(countPrefix + (!phase.isEmpty() ? phase : (isFp ? "Verifying tags & fetching album art..." : "Verification Complete")));
+                                }
                                 if (localFpProgressBar != null) {
                                     localFpProgressBar.setVisibility(isFp ? View.VISIBLE : View.GONE);
                                     localFpProgressBar.setProgress(pct);
                                 }
                                 if (localFpStatus != null) {
                                     localFpStatus.setVisibility(View.VISIBLE);
-                                    String tot = totalFiles > 0 ? (" / " + totalFiles) : "";
-                                    localFpStatus.setText(currentFpActionLabel + ": " + pct + "% (Processed: " + enriched + tot + ")");
+                                    localFpStatus.setText(!stepDetail.isEmpty()
+                                        ? (stepDetail + (isFp ? (" (" + pct + "%)") : ""))
+                                        : (currentFpActionLabel + ": " + pct + "%"));
+                                }
+                                if (localFpCounters != null) {
+                                    localFpCounters.setText("Tags Fixed: " + tagsFixed + "  |  Album Art Found: " + artFound + "  |  Saved to Files: " + filesSaved + "  |  Still Missing Art: " + stillNoArt);
                                 }
 
                                 if (isFp) {
+                                    if (!isVerifyButtonSpinning && btnLocalFpVerifyAll != null) {
+                                        isVerifyButtonSpinning = true;
+                                        startButtonSpinner(btnLocalFpVerifyAll);
+                                    }
+                                    if (btnLocalFpVerifyAll != null) {
+                                        btnLocalFpVerifyAll.setEnabled(false);
+                                        btnLocalFpVerifyAll.setText("Running VLC Verify & Album Art (" + pct + "%)...");
+                                    }
                                     if (isLocalFpPolling) {
-                                        handler.postDelayed(pollLocalFpRunnable, 1200);
+                                        handler.postDelayed(pollLocalFpRunnable, 900);
                                     }
                                 } else {
                                     isLocalFpPolling = false;
-                                    if (localFpProgressBar != null) localFpProgressBar.setVisibility(View.GONE);
-                                    if (localFpStatus != null) localFpStatus.setText("Completed " + currentFpActionLabel + "!");
-                                    showToast(currentFpActionLabel + " finished!", true);
-                                    loadIncompleteSongs();
+                                    if (isVerifyButtonSpinning && btnLocalFpVerifyAll != null) {
+                                        isVerifyButtonSpinning = false;
+                                        stopButtonSpinner(btnLocalFpVerifyAll);
+                                    }
+                                    if (btnLocalFpVerifyAll != null) {
+                                        btnLocalFpVerifyAll.setEnabled(true);
+                                        btnLocalFpVerifyAll.setText("Verify Tags & Fetch Missing Album Art (VLC + Online + Save)");
+                                    }
+                                    if (bitmapCache != null) {
+                                        bitmapCache.clear();
+                                    }
+                                    showToast("Verification complete! Art found: " + artFound + ", Tags fixed: " + tagsFixed, true);
+                                    loadIncompleteSongs(null);
                                 }
                             } catch (Exception e) {}
                         }
@@ -6491,35 +7610,51 @@ public class MainActivity extends Activity {
                 @Override
                 public void onError(String error) {
                     if (isLocalFpPolling) {
-                        handler.postDelayed(pollLocalFpRunnable, 2500);
+                        handler.postDelayed(pollLocalFpRunnable, 2000);
                     }
                 }
             });
         }
     };
 
-    private void runFingerprintAction(final String endpoint, final String label) {
+    private void runUnifiedVerifyAndArt(final Button triggerBtn) {
         if (api == null) return;
-        currentFpActionLabel = label;
+        currentFpActionLabel = "VLC Verify & Album Art";
+        if (localFpLiveCard != null) localFpLiveCard.setVisibility(View.VISIBLE);
+        if (localFpPhase != null) localFpPhase.setText("Starting VLC Verification & Album Art Lookup...");
         if (localFpProgressBar != null) {
             localFpProgressBar.setVisibility(View.VISIBLE);
             localFpProgressBar.setProgress(0);
         }
         if (localFpStatus != null) {
             localFpStatus.setVisibility(View.VISIBLE);
-            localFpStatus.setText("Running " + label + "...");
+            localFpStatus.setText("Contacting PC to check missing tags and missing album art...");
+        }
+        if (localFpCounters != null) {
+            localFpCounters.setText("Tags Fixed: 0  |  Album Art Found: 0  |  Saved to Files: 0  |  Still Missing Art: 0");
+        }
+        if (!isVerifyButtonSpinning && btnLocalFpVerifyAll != null) {
+            isVerifyButtonSpinning = true;
+            startButtonSpinner(btnLocalFpVerifyAll);
+            btnLocalFpVerifyAll.setEnabled(false);
         }
 
-        api.get(endpoint, new ApiClient.Callback() {
+        api.get("/api/indexer/verify_all", new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
-                startFingerprintActionPoll(label);
+                startFingerprintActionPoll("VLC Verify & Album Art");
             }
             @Override
             public void onError(String error) {
-                showToast("Action failed: " + error, false);
-                if (localFpProgressBar != null) localFpProgressBar.setVisibility(View.GONE);
-                if (localFpStatus != null) localFpStatus.setVisibility(View.GONE);
+                if (isVerifyButtonSpinning && btnLocalFpVerifyAll != null) {
+                    isVerifyButtonSpinning = false;
+                    stopButtonSpinner(btnLocalFpVerifyAll);
+                }
+                if (btnLocalFpVerifyAll != null) {
+                    btnLocalFpVerifyAll.setEnabled(true);
+                    btnLocalFpVerifyAll.setText("Verify Tags & Fetch Missing Album Art (VLC + Online + Save)");
+                }
+                showToast("Verification failed to start: " + error, false);
             }
         });
     }
@@ -6536,19 +7671,29 @@ public class MainActivity extends Activity {
     private final java.util.ArrayList<android.util.Pair<String, TextView>> localSongTitleViews = new java.util.ArrayList<android.util.Pair<String, TextView>>();
 
     private void updateLocalSongTitleHighlights() {
+        java.util.HashSet<TextView> activeViews = new java.util.HashSet<TextView>();
+        java.util.HashSet<TextView> allViews = new java.util.HashSet<TextView>();
         for (int i = 0; i < localSongTitleViews.size(); i++) {
             android.util.Pair<String, TextView> entry = localSongTitleViews.get(i);
             if (entry != null && entry.second != null) {
-                boolean active = entry.first != null && !entry.first.isEmpty() && entry.first.equals(currentLocalNpPath);
-                entry.second.setTextColor(active ? 0xFF00FFaa : 0xFFFFFFFF);
+                allViews.add(entry.second);
+                if (entry.first != null && !entry.first.isEmpty() && entry.first.equals(currentLocalNpPath)) {
+                    activeViews.add(entry.second);
+                }
             }
+        }
+        for (TextView tv : allViews) {
+            tv.setTextColor(activeViews.contains(tv) ? 0xFF00FFaa : 0xFFFFFFFF);
         }
     }
 
-    private String buildLocalArtUrl(String filePath, String artist, String album, int sizePx) {
+    private String buildLocalArtUrl(String filePath, String artist, String album, int sizePx, boolean isCollection) {
         if (currentIp == null || currentIp.isEmpty()) return "";
         try {
             StringBuilder sb = new StringBuilder("http://").append(currentIp).append(":8080/api/indexer/art?size=").append(sizePx);
+            if (isCollection) {
+                sb.append("&collection=1");
+            }
             if (filePath != null && !filePath.isEmpty()) {
                 sb.append("&path=").append(java.net.URLEncoder.encode(filePath, "UTF-8"));
             }
@@ -6565,11 +7710,15 @@ public class MainActivity extends Activity {
     }
 
     private void addLocalArtView(LinearLayout row, final String artUrl, final boolean hasArt) {
+        addLocalArtView(row, artUrl, hasArt, 100);
+    }
+
+    private void addLocalArtView(LinearLayout row, final String artUrl, final boolean hasArt, final int boxSizePx) {
         if (!prefs.getBoolean("show_album_art", true)) return;
 
         final RelativeLayout artContainer = new RelativeLayout(MainActivity.this);
-        artContainer.setLayoutParams(new LinearLayout.LayoutParams(100, 100));
-        artContainer.setPadding(0, 0, 15, 0);
+        artContainer.setLayoutParams(new LinearLayout.LayoutParams(boxSizePx, boxSizePx));
+        artContainer.setPadding(0, 0, 14, 0);
         row.addView(artContainer);
 
         final ImageView img = new ImageView(MainActivity.this);
@@ -6584,40 +7733,16 @@ public class MainActivity extends Activity {
         pb.setVisibility(View.GONE);
         artContainer.addView(pb);
 
-        final LinearLayout errLayout = new LinearLayout(MainActivity.this);
-        errLayout.setOrientation(LinearLayout.VERTICAL);
-        errLayout.setGravity(android.view.Gravity.CENTER);
-        RelativeLayout.LayoutParams errParams = new RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
-        errParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-        errLayout.setLayoutParams(errParams);
-        errLayout.setVisibility(View.GONE);
-
-        final TextView errText = new TextView(MainActivity.this);
-        errText.setTextColor(0xFFFFFFFF);
-        errText.setTextSize(10);
-        errText.setGravity(android.view.Gravity.CENTER);
-        errLayout.addView(errText);
-
-        final Button retryBtn = new Button(MainActivity.this);
-        retryBtn.setText("Retry");
-        retryBtn.setTextSize(10);
-        retryBtn.setPadding(2, 2, 2, 2);
-        styleDynamicButton(retryBtn);
-        errLayout.addView(retryBtn);
-
-        artContainer.addView(errLayout);
-
         final int gen = localArtLoadGeneration;
         final Runnable fetchImage = new Runnable() {
             @Override
             public void run() {
                 img.setTag(null);
-                img.setImageBitmap(null);
-                errLayout.setVisibility(View.GONE);
+                img.setImageDrawable(null);
 
                 if (!hasArt || artUrl == null || artUrl.isEmpty()) {
                     pb.setVisibility(View.GONE);
-                    img.setImageResource(R.drawable.ic_folder);
+                    img.setImageDrawable(new NoArtPlaceholderDrawable(boxSizePx < 60));
                     return;
                 }
 
@@ -6635,7 +7760,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (gen != localArtLoadGeneration || !artUrl.equals(img.getTag())) return;
-                        final Bitmap b = downloadAndDecodeBitmap(artUrl, 100, 100, false);
+                        final Bitmap b = downloadAndDecodeBitmap(artUrl, boxSizePx, boxSizePx, false);
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
@@ -6648,9 +7773,7 @@ public class MainActivity extends Activity {
                                     }
                                 } else {
                                     if (artUrl.equals(img.getTag())) {
-                                        img.setImageResource(R.drawable.ic_error);
-                                        errText.setText("Download failed");
-                                        errLayout.setVisibility(View.VISIBLE);
+                                        img.setImageDrawable(new NoArtPlaceholderDrawable(boxSizePx < 60));
                                     }
                                 }
                             }
@@ -6660,19 +7783,15 @@ public class MainActivity extends Activity {
             }
         };
 
-        retryBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                fetchImage.run();
-            }
-        });
-
         fetchImage.run();
     }
 
     private final Runnable pollLocalPlayer = new Runnable() {
         @Override
         public void run() {
+            if (!isLocalPlaying) {
+                return;
+            }
             if (isLocalPlayerPolling) {
                 handler.postDelayed(this, 3000);
                 return;
@@ -6690,33 +7809,33 @@ public class MainActivity extends Activity {
                             @Override
                             public void run() {
                                 try {
-                                    String prevPath = currentLocalNpPath;
                                     JSONObject player = new JSONObject(response);
                                     updateLocalPlayerUi(player);
-                                    if (!prevPath.equals(currentLocalNpPath) && currentLocalSubTab == 3) {
-                                        loadLocalQueue();
-                                    }
                                 } catch (Exception e) {}
                             }
                         });
-                        handler.removeCallbacks(pollLocalPlayer);
-                        handler.postDelayed(pollLocalPlayer, 3000);
+                        if (isLocalPlaying) {
+                            handler.removeCallbacks(pollLocalPlayer);
+                            handler.postDelayed(pollLocalPlayer, 3000);
+                        }
                     }
                     @Override
                     public void onError(String error) {
                         isLocalPlayerPolling = false;
-                        handler.removeCallbacks(pollLocalPlayer);
-                        handler.postDelayed(pollLocalPlayer, 3000);
+                        if (isLocalPlaying) {
+                            handler.removeCallbacks(pollLocalPlayer);
+                            handler.postDelayed(pollLocalPlayer, 3000);
+                        }
                     }
                 });
-            } else {
+            } else if (isLocalPlaying) {
                 handler.removeCallbacks(pollLocalPlayer);
                 handler.postDelayed(pollLocalPlayer, 3000);
             }
         }
     };
 
-    private void switchLocalLibrarySubTab(int index) {
+    private void switchLocalLibrarySubTab(int index, Button triggerBtn) {
         currentLocalSubTab = index;
         if (btnLocalSubSongs != null) {
             btnLocalSubSongs.setTextColor(index == 0 ? 0xFF00d4ff : 0xFF8892b0);
@@ -6739,22 +7858,22 @@ public class MainActivity extends Activity {
             btnLocalSubUnindexed.setBackgroundColor(index == 4 ? 0xFF1a1f36 : 0xFF111827);
         }
 
-        String query = localSearchInput != null ? localSearchInput.getText().toString().trim() : "";
         if (index == 0) {
-            loadLocalSongs(query);
+            loadLocalSongs(currentLocalCommittedQuery, triggerBtn);
         } else if (index == 1) {
-            loadLocalArtists();
+            loadLocalArtists(triggerBtn);
         } else if (index == 2) {
-            loadLocalAlbums();
+            loadLocalAlbums(triggerBtn);
         } else if (index == 3) {
-            loadLocalQueue();
+            loadLocalQueue(triggerBtn);
         } else if (index == 4) {
-            loadLocalUnindexed(query);
+            loadLocalUnindexed(currentLocalCommittedQuery, triggerBtn);
         }
     }
 
-    private void loadLocalSongs(final String query) {
+    private void loadLocalSongs(final String query, final Button triggerBtn) {
         if (api == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         StringBuilder ep = new StringBuilder("/api/indexer/songs?limit=" + LOCAL_SONGS_LIMIT + "&offset=" + currentLocalSongsOffset);
         try {
             if (currentLocalFilterArtist != null && !currentLocalFilterArtist.isEmpty()) {
@@ -6772,6 +7891,7 @@ public class MainActivity extends Activity {
         api.get(ep.toString(), new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -6790,6 +7910,7 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to load songs: " + error, false);
             }
         });
@@ -6829,15 +7950,14 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     if (localSearchInput != null) {
-                        localSearchIgnoreTextChange = true;
                         localSearchInput.setText("");
-                        localSearchIgnoreTextChange = false;
                     }
+                    currentLocalCommittedQuery = "";
                     currentLocalFilterArtist = null;
                     currentLocalFilterAlbum = null;
                     currentLocalFilterAlbumArtist = null;
                     currentLocalSongsOffset = 0;
-                    loadLocalSongs("");
+                    loadLocalSongs("", (Button) v);
                 }
             });
             filterBar.addView(btnClear);
@@ -6846,75 +7966,59 @@ public class MainActivity extends Activity {
 
         if (songs == null || songs.length() == 0) {
             TextView empty = new TextView(this);
-            empty.setText("No songs found. Try a different search or rescan folders.");
+            empty.setText("No songs found. Tap Search with a different query or Rescan folders.");
             empty.setTextColor(0xFF8892b0);
             empty.setPadding(15, 20, 15, 20);
             localLibraryItemsContainer.addView(empty);
             return;
         }
 
-        // Pagination Bar (50 per page, matching Spotify playlists)
-        if (totalSongs > limit || offset > 0) {
-            LinearLayout pageRow = new LinearLayout(MainActivity.this);
-            pageRow.setOrientation(LinearLayout.HORIZONTAL);
-            pageRow.setPadding(10, 6, 10, 12);
-            pageRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-
-            Button prevBtn = new Button(MainActivity.this);
-            prevBtn.setText("< Prev " + limit);
-            styleDynamicButton(prevBtn);
-            prevBtn.setEnabled(offset > 0);
-            prevBtn.setOnClickListener(new View.OnClickListener() {
+        addPaginationRow(
+            localLibraryItemsContainer,
+            totalSongs,
+            offset,
+            limit,
+            songs.length(),
+            new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     currentLocalSongsOffset = Math.max(0, offset - limit);
-                    loadLocalSongs(query);
+                    loadLocalSongs(query, (Button) v);
                 }
-            });
-            pageRow.addView(prevBtn);
-
-            int startNum = totalSongs > 0 ? (offset + 1) : 0;
-            int endNum = Math.min(offset + songs.length(), totalSongs > 0 ? totalSongs : offset + songs.length());
-            TextView pageInfo = new TextView(MainActivity.this);
-            pageInfo.setText("Showing " + startNum + " - " + endNum + " of " + totalSongs);
-            pageInfo.setTextColor(0xFF8892b0);
-            pageInfo.setTextSize(14);
-            pageInfo.setGravity(android.view.Gravity.CENTER);
-            pageInfo.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            pageRow.addView(pageInfo);
-
-            Button nextBtn = new Button(MainActivity.this);
-            nextBtn.setText("Next " + limit + " >");
-            styleDynamicButton(nextBtn);
-            nextBtn.setEnabled(offset + limit < totalSongs);
-            nextBtn.setOnClickListener(new View.OnClickListener() {
+            },
+            new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     currentLocalSongsOffset = offset + limit;
-                    loadLocalSongs(query);
+                    loadLocalSongs(query, (Button) v);
                 }
-            });
-            pageRow.addView(nextBtn);
-            localLibraryItemsContainer.addView(pageRow);
-        }
+            }
+        );
 
         for (int i = 0; i < songs.length(); i++) {
             final JSONObject s = songs.optJSONObject(i);
             if (s == null) continue;
             final String filePath = s.optString("file_path", "");
+            final String artFilePath = s.optString("art_file_path", filePath);
             final String title = s.optString("title", s.optString("file_name", "Untitled"));
             final String artist = s.optString("contributing_artists", s.optString("artist", "Unknown Artist"));
             final String album = s.optString("album", "");
+            final String artArtist = s.optString("art_artist", artist);
+            final String artAlbum = s.optString("art_album", album);
             final String duration = s.optString("duration_formatted", "");
             final boolean hasArt = s.optBoolean("has_art", false);
+            final int variantCount = s.optInt("variant_count", 1);
+            final String qualitySummary = s.optString("quality_summary", "");
+            final String groupKey = s.optString("group_key", "");
+            final JSONArray variants = s.optJSONArray("variants");
             final int pos = offset + i;
 
             LinearLayout row = new LinearLayout(MainActivity.this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(10, 15, 10, 15);
+            row.setPadding(10, 14, 10, 14);
             row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-            String artUrl = buildLocalArtUrl(filePath, artist, album, 200);
+            String artUrl = buildLocalArtUrl(artFilePath, artArtist, artAlbum, 200, false);
             addLocalArtView(row, artUrl, hasArt);
 
             TextView num = new TextView(MainActivity.this);
@@ -6930,21 +8034,38 @@ public class MainActivity extends Activity {
             TextView tvTitle = new TextView(MainActivity.this);
             tvTitle.setText(title);
             tvTitle.setTextSize(16);
-            if (!filePath.isEmpty() && filePath.equals(currentLocalNpPath)) {
-                tvTitle.setTextColor(0xFF00FFaa);
-            } else {
-                tvTitle.setTextColor(0xFFFFFFFF);
+
+            boolean isCurrentGroupActive = false;
+            if (variants != null && variants.length() > 0) {
+                for (int vi = 0; vi < variants.length(); vi++) {
+                    JSONObject vo = variants.optJSONObject(vi);
+                    String vp = vo != null ? vo.optString("file_path", "") : "";
+                    if (!vp.isEmpty()) {
+                        localSongTitleViews.add(new android.util.Pair<String, TextView>(vp, tvTitle));
+                        if (vp.equals(currentLocalNpPath)) {
+                            isCurrentGroupActive = true;
+                        }
+                    }
+                }
+            } else if (!filePath.isEmpty()) {
+                localSongTitleViews.add(new android.util.Pair<String, TextView>(filePath, tvTitle));
+                if (filePath.equals(currentLocalNpPath)) {
+                    isCurrentGroupActive = true;
+                }
             }
+            tvTitle.setTextColor(isCurrentGroupActive ? 0xFF00FFaa : 0xFFFFFFFF);
             tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
             tvTitle.setSingleLine(true);
             tvTitle.setEllipsize(TextUtils.TruncateAt.END);
             textCol.addView(tvTitle);
-            localSongTitleViews.add(new android.util.Pair<String, TextView>(filePath, tvTitle));
 
             TextView tvSub = new TextView(MainActivity.this);
             String subText = artist;
             if (album != null && album.length() > 0) {
                 subText = subText.length() > 0 ? (subText + "  •  " + album) : album;
+            }
+            if (variantCount <= 1 && qualitySummary != null && qualitySummary.length() > 0) {
+                subText = subText.length() > 0 ? (subText + "  •  " + qualitySummary) : qualitySummary;
             }
             if (duration != null && duration.length() > 0) {
                 subText = subText.length() > 0 ? (subText + "  •  " + duration) : duration;
@@ -6956,29 +8077,78 @@ public class MainActivity extends Activity {
             tvSub.setEllipsize(TextUtils.TruncateAt.END);
             textCol.addView(tvSub);
 
+            if (variantCount > 1 && qualitySummary != null && qualitySummary.length() > 0) {
+                TextView tvQual = new TextView(MainActivity.this);
+                String savedSongRule = getSongQualityPref(groupKey);
+                String ruleSuffix = "";
+                if ("highest".equalsIgnoreCase(savedSongRule)) {
+                    ruleSuffix = "  [Saved: Highest — Hold Play to change]";
+                } else if ("lowest".equalsIgnoreCase(savedSongRule)) {
+                    ruleSuffix = "  [Saved: Lowest — Hold Play to change]";
+                } else if (!"ask".equalsIgnoreCase(getGlobalQualityPref())) {
+                    ruleSuffix = "  [Default: " + ("highest".equalsIgnoreCase(getGlobalQualityPref()) ? "Highest" : "Lowest") + " — Hold Play to change]";
+                }
+                tvQual.setText(qualitySummary + ruleSuffix);
+                tvQual.setTextSize(12);
+                tvQual.setTextColor(0xFF00d4ff);
+                tvQual.setTypeface(null, Typeface.BOLD);
+                tvQual.setSingleLine(true);
+                tvQual.setEllipsize(TextUtils.TruncateAt.END);
+                tvQual.setPadding(0, 2, 0, 0);
+                textCol.addView(tvQual);
+            }
+
             row.addView(textCol);
 
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
 
-            Button playSongBtn = new Button(MainActivity.this);
+            final Button playSongBtn = new Button(MainActivity.this);
             playSongBtn.setText("Play");
             styleDynamicButton(playSongBtn);
             playSongBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    playLocalSong(filePath, title, artist, album, hasArt);
+                    handleLocalSongAction(s, false, false, playSongBtn);
+                }
+            });
+            playSongBtn.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    handleLocalSongAction(s, false, true, playSongBtn);
+                    return true;
                 }
             });
             btns.addView(playSongBtn);
 
-            Button queueSongBtn = new Button(MainActivity.this);
+            textCol.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    handleLocalSongAction(s, false, false, playSongBtn);
+                }
+            });
+            textCol.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    handleLocalSongAction(s, false, true, playSongBtn);
+                    return true;
+                }
+            });
+
+            final Button queueSongBtn = new Button(MainActivity.this);
             queueSongBtn.setText("Queue");
             styleDynamicButton(queueSongBtn);
             queueSongBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    queueLocalSong(filePath, title);
+                    handleLocalSongAction(s, true, false, queueSongBtn);
+                }
+            });
+            queueSongBtn.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    handleLocalSongAction(s, true, true, queueSongBtn);
+                    return true;
                 }
             });
             btns.addView(queueSongBtn);
@@ -6988,30 +8158,43 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void loadLocalArtists() {
+    private void loadLocalArtists(final Button triggerBtn) {
         if (api == null) return;
-        api.get("/api/indexer/artists", new ApiClient.Callback() {
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        StringBuilder ep = new StringBuilder("/api/indexer/artists?limit=50&offset=" + Math.max(0, currentLocalArtistsOffset));
+        try {
+            if (currentLocalCommittedQuery != null && !currentLocalCommittedQuery.isEmpty()) {
+                ep.append("&q=").append(java.net.URLEncoder.encode(currentLocalCommittedQuery, "UTF-8"));
+            }
+        } catch (Exception ignored) {}
+        api.get(ep.toString(), new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             JSONObject json = new JSONObject(response);
                             JSONArray artists = json.optJSONArray("artists");
-                            renderLocalArtistsList(artists);
+                            int total = json.optInt("total", artists != null ? artists.length() : 0);
+                            int offset = json.optInt("offset", currentLocalArtistsOffset);
+                            int limit = json.optInt("limit", 50);
+                            currentLocalArtistsOffset = offset;
+                            renderLocalArtistsList(artists, total, offset, limit);
                         } catch (Exception e) {}
                     }
                 });
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to load artists: " + error, false);
             }
         });
     }
 
-    private void renderLocalArtistsList(JSONArray artists) {
+    private void renderLocalArtistsList(JSONArray artists, final int totalArtists, final int offset, final int limit) {
         if (localLibraryItemsContainer == null) return;
         localArtLoadGeneration++;
         localSongTitleViews.clear();
@@ -7024,6 +8207,28 @@ public class MainActivity extends Activity {
             localLibraryItemsContainer.addView(empty);
             return;
         }
+
+        addPaginationRow(
+            localLibraryItemsContainer,
+            totalArtists,
+            offset,
+            limit,
+            artists.length(),
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentLocalArtistsOffset = Math.max(0, offset - limit);
+                    loadLocalArtists((Button) v);
+                }
+            },
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentLocalArtistsOffset = offset + limit;
+                    loadLocalArtists((Button) v);
+                }
+            }
+        );
 
         for (int i = 0; i < artists.length(); i++) {
             final JSONObject a = artists.optJSONObject(i);
@@ -7039,7 +8244,7 @@ public class MainActivity extends Activity {
             row.setPadding(10, 15, 10, 15);
             row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-            String artUrl = buildLocalArtUrl(samplePath, name, "", 200);
+            String artUrl = buildLocalArtUrl(samplePath, name, "", 200, true);
             addLocalArtView(row, artUrl, hasArt);
 
             LinearLayout textCol = new LinearLayout(MainActivity.this);
@@ -7069,7 +8274,7 @@ public class MainActivity extends Activity {
                     currentLocalFilterAlbum = null;
                     currentLocalFilterAlbumArtist = null;
                     currentLocalSongsOffset = 0;
-                    switchLocalLibrarySubTab(0);
+                    switchLocalLibrarySubTab(0, null);
                 }
             });
 
@@ -7078,7 +8283,7 @@ public class MainActivity extends Activity {
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
 
-            Button songsBtn = new Button(MainActivity.this);
+            final Button songsBtn = new Button(MainActivity.this);
             songsBtn.setText("Songs");
             styleDynamicButton(songsBtn);
             songsBtn.setOnClickListener(new View.OnClickListener() {
@@ -7088,18 +8293,18 @@ public class MainActivity extends Activity {
                     currentLocalFilterAlbum = null;
                     currentLocalFilterAlbumArtist = null;
                     currentLocalSongsOffset = 0;
-                    switchLocalLibrarySubTab(0);
+                    switchLocalLibrarySubTab(0, songsBtn);
                 }
             });
             btns.addView(songsBtn);
 
-            Button playBtn = new Button(MainActivity.this);
+            final Button playBtn = new Button(MainActivity.this);
             playBtn.setText("Play");
             styleDynamicButton(playBtn);
             playBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    playLocalCollection(name, "", name);
+                    playLocalCollection(name, "", name, playBtn);
                 }
             });
             btns.addView(playBtn);
@@ -7109,30 +8314,43 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void loadLocalAlbums() {
+    private void loadLocalAlbums(final Button triggerBtn) {
         if (api == null) return;
-        api.get("/api/indexer/albums", new ApiClient.Callback() {
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        StringBuilder ep = new StringBuilder("/api/indexer/albums?limit=50&offset=" + Math.max(0, currentLocalAlbumsOffset));
+        try {
+            if (currentLocalCommittedQuery != null && !currentLocalCommittedQuery.isEmpty()) {
+                ep.append("&q=").append(java.net.URLEncoder.encode(currentLocalCommittedQuery, "UTF-8"));
+            }
+        } catch (Exception ignored) {}
+        api.get(ep.toString(), new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             JSONObject json = new JSONObject(response);
                             JSONArray albums = json.optJSONArray("albums");
-                            renderLocalAlbumsList(albums);
+                            int total = json.optInt("total", albums != null ? albums.length() : 0);
+                            int offset = json.optInt("offset", currentLocalAlbumsOffset);
+                            int limit = json.optInt("limit", 50);
+                            currentLocalAlbumsOffset = offset;
+                            renderLocalAlbumsList(albums, total, offset, limit);
                         } catch (Exception e) {}
                     }
                 });
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to load albums: " + error, false);
             }
         });
     }
 
-    private void renderLocalAlbumsList(JSONArray albums) {
+    private void renderLocalAlbumsList(JSONArray albums, final int totalAlbums, final int offset, final int limit) {
         if (localLibraryItemsContainer == null) return;
         localArtLoadGeneration++;
         localSongTitleViews.clear();
@@ -7145,6 +8363,28 @@ public class MainActivity extends Activity {
             localLibraryItemsContainer.addView(empty);
             return;
         }
+
+        addPaginationRow(
+            localLibraryItemsContainer,
+            totalAlbums,
+            offset,
+            limit,
+            albums.length(),
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentLocalAlbumsOffset = Math.max(0, offset - limit);
+                    loadLocalAlbums((Button) v);
+                }
+            },
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    currentLocalAlbumsOffset = offset + limit;
+                    loadLocalAlbums((Button) v);
+                }
+            }
+        );
 
         for (int i = 0; i < albums.length(); i++) {
             final JSONObject alb = albums.optJSONObject(i);
@@ -7161,7 +8401,7 @@ public class MainActivity extends Activity {
             row.setPadding(10, 15, 10, 15);
             row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-            String artUrl = buildLocalArtUrl(samplePath, artistName, albumName, 200);
+            String artUrl = buildLocalArtUrl(samplePath, artistName, albumName, 200, true);
             addLocalArtView(row, artUrl, hasArt);
 
             LinearLayout textCol = new LinearLayout(MainActivity.this);
@@ -7194,7 +8434,7 @@ public class MainActivity extends Activity {
                     currentLocalFilterArtist = null;
                     currentLocalFilterAlbumArtist = artistName;
                     currentLocalSongsOffset = 0;
-                    switchLocalLibrarySubTab(0);
+                    switchLocalLibrarySubTab(0, null);
                 }
             });
 
@@ -7203,7 +8443,7 @@ public class MainActivity extends Activity {
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
 
-            Button songsBtn = new Button(MainActivity.this);
+            final Button songsBtn = new Button(MainActivity.this);
             songsBtn.setText("Songs");
             styleDynamicButton(songsBtn);
             songsBtn.setOnClickListener(new View.OnClickListener() {
@@ -7213,18 +8453,18 @@ public class MainActivity extends Activity {
                     currentLocalFilterArtist = null;
                     currentLocalFilterAlbumArtist = artistName;
                     currentLocalSongsOffset = 0;
-                    switchLocalLibrarySubTab(0);
+                    switchLocalLibrarySubTab(0, songsBtn);
                 }
             });
             btns.addView(songsBtn);
 
-            Button playBtn = new Button(MainActivity.this);
+            final Button playBtn = new Button(MainActivity.this);
             playBtn.setText("Play");
             styleDynamicButton(playBtn);
             playBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    playLocalCollection(artistName, albumName, albumName);
+                    playLocalCollection(artistName, albumName, albumName, playBtn);
                 }
             });
             btns.addView(playBtn);
@@ -7234,13 +8474,15 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void loadLocalQueue() {
+    private void loadLocalQueue(final Button triggerBtn) {
         if (api == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         final int loadId = startLoading("Loading Queue...");
         api.get("/api/indexer/queue", new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -7258,8 +8500,10 @@ public class MainActivity extends Activity {
                                     final JSONObject item = items.getJSONObject(i);
                                     final String filePath = item.optString("file_path", "");
                                     final String name = item.optString("title", "Unknown");
-                                    final String artist = item.optString("artist", "");
+                                    final String artist = item.optString("artist", "Unknown Artist");
                                     final String album = item.optString("album", "");
+                                    final String shortQuality = item.optString("short_quality", "");
+                                    final String duration = item.optString("duration_formatted", "");
                                     final boolean hasArt = item.optBoolean("has_art", false);
                                     final int queuePos = i;
 
@@ -7268,7 +8512,7 @@ public class MainActivity extends Activity {
                                     row.setPadding(10, 15, 10, 15);
                                     row.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
-                                    String artUrl = buildLocalArtUrl(filePath, artist, album, 200);
+                                    String artUrl = buildLocalArtUrl(filePath, artist, album, 200, false);
                                     addLocalArtView(row, artUrl, hasArt);
 
                                     TextView num = new TextView(MainActivity.this);
@@ -7277,60 +8521,87 @@ public class MainActivity extends Activity {
                                     num.setTextSize(16);
                                     row.addView(num);
 
-                                    TextView tv = new TextView(MainActivity.this);
-                                    tv.setText(artist.isEmpty() ? name : name + " - " + artist);
-                                    tv.setTextColor(0xFFffffff);
-                                    tv.setTextSize(16);
-                                    tv.setSingleLine(true);
-                                    tv.setEllipsize(TextUtils.TruncateAt.END);
-                                    tv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-                                    row.addView(tv);
+                                    LinearLayout textCol = new LinearLayout(MainActivity.this);
+                                    textCol.setOrientation(LinearLayout.VERTICAL);
+                                    textCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+                                    TextView tvTitle = new TextView(MainActivity.this);
+                                    tvTitle.setText(name);
+                                    tvTitle.setTextSize(16);
+                                    tvTitle.setTextColor((!filePath.isEmpty() && filePath.equals(currentLocalNpPath)) ? 0xFF00FFaa : 0xFFFFFFFF);
+                                    tvTitle.setTypeface(null, Typeface.BOLD);
+                                    tvTitle.setSingleLine(true);
+                                    tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+                                    textCol.addView(tvTitle);
+                                    if (!filePath.isEmpty()) {
+                                        localSongTitleViews.add(new android.util.Pair<String, TextView>(filePath, tvTitle));
+                                    }
+
+                                    TextView tvSub = new TextView(MainActivity.this);
+                                    String subText = artist;
+                                    if (album != null && !album.isEmpty()) {
+                                        subText = subText.isEmpty() ? album : (subText + "  •  " + album);
+                                    }
+                                    if (shortQuality != null && !shortQuality.isEmpty()) {
+                                        subText = subText.isEmpty() ? shortQuality : (subText + "  •  " + shortQuality);
+                                    }
+                                    if (duration != null && !duration.isEmpty()) {
+                                        subText = subText.isEmpty() ? duration : (subText + "  •  " + duration);
+                                    }
+                                    tvSub.setText(subText);
+                                    tvSub.setTextSize(13);
+                                    tvSub.setTextColor(0xFF8892b0);
+                                    tvSub.setSingleLine(true);
+                                    tvSub.setEllipsize(TextUtils.TruncateAt.END);
+                                    textCol.addView(tvSub);
+
+                                    row.addView(textCol);
 
                                     LinearLayout btns = new LinearLayout(MainActivity.this);
                                     btns.setOrientation(LinearLayout.HORIZONTAL);
 
-                                    Button btnPlay = new Button(MainActivity.this);
+                                    final Button btnPlay = new Button(MainActivity.this);
                                     btnPlay.setText("Play");
                                     btnPlay.setPadding(16, 10, 16, 10);
                                     styleDynamicButton(btnPlay);
                                     btnPlay.setOnClickListener(new View.OnClickListener() {
                                         @Override
                                         public void onClick(View v) {
-                                            playLocalQueueItem(queuePos, name);
+                                            playLocalQueueItem(queuePos, name, btnPlay);
                                         }
                                     });
                                     btns.addView(btnPlay);
 
                                     if (queuePos > 0) {
-                                        Button btnUp = new Button(MainActivity.this);
+                                        final Button btnUp = new Button(MainActivity.this);
                                         btnUp.setText("Up");
                                         btnUp.setPadding(14, 10, 14, 10);
                                         styleDynamicButton(btnUp);
                                         btnUp.setOnClickListener(new View.OnClickListener() {
                                             @Override
                                             public void onClick(View v) {
-                                                moveLocalQueueItem(queuePos, queuePos - 1);
+                                                moveLocalQueueItem(queuePos, queuePos - 1, btnUp);
                                             }
                                         });
                                         btns.addView(btnUp);
                                     }
 
                                     if (queuePos < totalItems - 1) {
-                                        Button btnDown = new Button(MainActivity.this);
+                                        final Button btnDown = new Button(MainActivity.this);
                                         btnDown.setText("Down");
                                         btnDown.setPadding(14, 10, 14, 10);
                                         styleDynamicButton(btnDown);
                                         btnDown.setOnClickListener(new View.OnClickListener() {
                                             @Override
                                             public void onClick(View v) {
-                                                moveLocalQueueItem(queuePos, queuePos + 1);
+                                                moveLocalQueueItem(queuePos, queuePos + 1, btnDown);
                                             }
                                         });
                                         btns.addView(btnDown);
                                     }
 
                                     if (totalItems > 1) {
-                                        Button btnMove = new Button(MainActivity.this);
+                                        final Button btnMove = new Button(MainActivity.this);
                                         btnMove.setText("Move");
                                         btnMove.setPadding(14, 10, 14, 10);
                                         styleDynamicButton(btnMove);
@@ -7343,14 +8614,14 @@ public class MainActivity extends Activity {
                                         btns.addView(btnMove);
                                     }
 
-                                    Button btnRemove = new Button(MainActivity.this);
+                                    final Button btnRemove = new Button(MainActivity.this);
                                     btnRemove.setText("Remove");
                                     btnRemove.setPadding(14, 10, 14, 10);
                                     styleDynamicButton(btnRemove);
                                     btnRemove.setOnClickListener(new View.OnClickListener() {
                                         @Override
                                         public void onClick(View v) {
-                                            removeLocalQueueItem(queuePos, name);
+                                            removeLocalQueueItem(queuePos, name, btnRemove);
                                         }
                                     });
                                     btns.addView(btnRemove);
@@ -7380,35 +8651,41 @@ public class MainActivity extends Activity {
             @Override
             public void onError(String error) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Queue load failed", false);
             }
         });
     }
 
-    private void queueLocalSong(final String filePath, final String title) {
+    private void queueLocalSong(final String filePath, final String title, final Button triggerBtn) {
         if (api == null || filePath == null || filePath.isEmpty()) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         String encoded = "";
         try { encoded = java.net.URLEncoder.encode(filePath, "UTF-8"); } catch (Exception e) {}
         api.get("/api/indexer/queue/add?path=" + encoded, new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Queued: " + title, true);
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to queue track", false);
             }
         });
     }
 
-    private void playLocalQueueItem(final int position, final String trackName) {
+    private void playLocalQueueItem(final int position, final String trackName, final Button triggerBtn) {
         if (api == null) return;
         isNpPlaying = false;
-        final int loadId = startLoading("Playing from Queue...");
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        final int loadId = startLoading("Playing Track...");
         api.get("/api/indexer/queue/play?position=" + position, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -7417,59 +8694,68 @@ public class MainActivity extends Activity {
                             updateLocalPlayerUi(json.optJSONObject("player_status"));
                         } catch (Exception e) {}
                         showToast("Playing: " + trackName, true);
-                        loadLocalQueue();
+                        handler.removeCallbacks(pollLocalPlayer);
+                        handler.postDelayed(pollLocalPlayer, 2500);
+                        loadLocalQueue(null);
                     }
                 });
             }
             @Override
             public void onError(String error) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to play queued track", false);
             }
         });
     }
 
-    private void removeLocalQueueItem(final int position, final String trackName) {
+    private void removeLocalQueueItem(final int position, final String trackName, final Button triggerBtn) {
         if (api == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         final int loadId = startLoading("Removing from Queue...");
         api.get("/api/indexer/queue/remove?position=" + position, new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Removed " + trackName, true);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        loadLocalQueue();
+                        loadLocalQueue(null);
                     }
                 });
             }
             @Override
             public void onError(String error) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to remove from queue", false);
             }
         });
     }
 
-    private void moveLocalQueueItem(final int fromPos, final int toPos) {
+    private void moveLocalQueueItem(final int fromPos, final int toPos, final Button triggerBtn) {
         if (api == null) return;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         final int loadId = startLoading("Reordering Queue...");
         api.get("/api/indexer/queue/move?from=" + fromPos + "&to=" + toPos, new ApiClient.Callback() {
             @Override
             public void onSuccess(String response) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Moved to #" + (toPos + 1), true);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        loadLocalQueue();
+                        loadLocalQueue(null);
                     }
                 });
             }
             @Override
             public void onError(String error) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Failed to move track in queue", false);
             }
         });
@@ -7507,7 +8793,7 @@ public class MainActivity extends Activity {
                             return;
                         }
                         if (targetZeroBased == fromPos) return;
-                        moveLocalQueueItem(fromPos, targetZeroBased);
+                        moveLocalQueueItem(fromPos, targetZeroBased, null);
                     } catch (Exception e) {
                         showToast("Invalid position number", false);
                     }
@@ -7517,12 +8803,14 @@ public class MainActivity extends Activity {
             .show();
     }
 
-    private void playNextLocalTrack() {
+    private void playNextLocalTrack(final Button triggerBtn) {
         if (api == null) return;
         isNpPlaying = false;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         api.get("/api/indexer/next", new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -7531,9 +8819,12 @@ public class MainActivity extends Activity {
                             updateLocalPlayerUi(json.optJSONObject("player_status"));
                             if (!json.optBoolean("ok", false)) {
                                 showToast("Queue is empty", true);
+                            } else {
+                                handler.removeCallbacks(pollLocalPlayer);
+                                handler.postDelayed(pollLocalPlayer, 2500);
                             }
                             if (currentLocalSubTab == 3) {
-                                loadLocalQueue();
+                                loadLocalQueue(null);
                             }
                         } catch (Exception e) {}
                     }
@@ -7541,21 +8832,25 @@ public class MainActivity extends Activity {
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Next track failed", false);
             }
         });
     }
 
-    private void playLocalCollection(final String artist, final String album, final String label) {
+    private void playLocalCollection(final String artist, final String album, final String label, final Button triggerBtn) {
         if (api == null) return;
         isNpPlaying = false;
-        StringBuilder ep = new StringBuilder("/api/indexer/play_collection?");
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
+        String qPref = getGlobalQualityPref();
+        if (!"lowest".equalsIgnoreCase(qPref)) qPref = "highest";
+        StringBuilder ep = new StringBuilder("/api/indexer/play_collection?quality=").append(qPref);
         try {
             if (artist != null && !artist.isEmpty()) {
-                ep.append("artist=").append(java.net.URLEncoder.encode(artist, "UTF-8")).append("&");
+                ep.append("&artist=").append(java.net.URLEncoder.encode(artist, "UTF-8"));
             }
             if (album != null && !album.isEmpty()) {
-                ep.append("album=").append(java.net.URLEncoder.encode(album, "UTF-8"));
+                ep.append("&album=").append(java.net.URLEncoder.encode(album, "UTF-8"));
             }
         } catch (Exception e) {}
 
@@ -7564,6 +8859,7 @@ public class MainActivity extends Activity {
             @Override
             public void onSuccess(final String response) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -7572,6 +8868,8 @@ public class MainActivity extends Activity {
                             updateLocalPlayerUi(json.optJSONObject("player_status"));
                             if (json.optBoolean("ok", false)) {
                                 showToast("Playing: " + label, true);
+                                handler.removeCallbacks(pollLocalPlayer);
+                                handler.postDelayed(pollLocalPlayer, 2500);
                             } else {
                                 showToast("No playable tracks found", false);
                             }
@@ -7582,27 +8880,36 @@ public class MainActivity extends Activity {
             @Override
             public void onError(String error) {
                 stopLoading(loadId);
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Playback failed: " + error, false);
             }
         });
     }
 
-    private void playLocalSong(final String filePath, final String title, final String artist, final String album, final boolean hasArt) {
+    private void playLocalSong(final String filePath, final String title, final String artist, final String album, final boolean hasArt, final String qualityBadge, final Button triggerBtn) {
         if (api == null || filePath == null || filePath.isEmpty()) return;
 
         isNpPlaying = false;
+        if (triggerBtn != null) startButtonSpinner(triggerBtn);
         String encoded = "";
         try { encoded = java.net.URLEncoder.encode(filePath, "UTF-8"); } catch (Exception e) {}
         api.get("/api/indexer/play?path=" + encoded, new ApiClient.Callback() {
             @Override
             public void onSuccess(final String response) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         isLocalPlaying = true;
                         currentLocalNpPath = filePath;
                         if (localNpTitle != null) localNpTitle.setText(title);
-                        if (localNpArtist != null) localNpArtist.setText(artist);
+                        if (localNpArtist != null) {
+                            String artDisp = artist;
+                            if (qualityBadge != null && !qualityBadge.isEmpty() && !qualityBadge.startsWith("2 ") && !qualityBadge.startsWith("3 ")) {
+                                artDisp = artDisp.isEmpty() ? qualityBadge : (artDisp + "  •  " + qualityBadge);
+                            }
+                            localNpArtist.setText(artDisp);
+                        }
                         if (btnLocalNpPlayPause != null) btnLocalNpPlayPause.setText("Pause");
                         updateLocalSongTitleHighlights();
                         updateLocalNpArt(filePath, artist, album, hasArt);
@@ -7611,12 +8918,19 @@ public class MainActivity extends Activity {
                             JSONObject ps = json.optJSONObject("player_status");
                             if (ps != null) updateLocalPlayerUi(ps);
                         } catch (Exception e) {}
-                        showToast("Playing: " + title, true);
+                        handler.removeCallbacks(pollLocalPlayer);
+                        handler.postDelayed(pollLocalPlayer, 2500);
+                        String toastMsg = "Playing: " + title;
+                        if (qualityBadge != null && !qualityBadge.isEmpty() && !qualityBadge.contains("Qualities:")) {
+                            toastMsg += " (" + qualityBadge + ")";
+                        }
+                        showToast(toastMsg, true);
                     }
                 });
             }
             @Override
             public void onError(String error) {
+                if (triggerBtn != null) stopButtonSpinner(triggerBtn);
                 showToast("Playback failed: " + error, false);
             }
         });
@@ -7627,14 +8941,14 @@ public class MainActivity extends Activity {
         if (!hasArt || !prefs.getBoolean("show_album_art", true)) {
             lastLocalNpArtUrl = "";
             localNpThumb.setTag(null);
-            localNpThumb.setImageResource(R.drawable.ic_folder);
+            localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
             return;
         }
-        final String artUrl = buildLocalArtUrl(filePath, artist, album, 150);
+        final String artUrl = buildLocalArtUrl(filePath, artist, album, 150, false);
         if (artUrl.isEmpty()) {
             lastLocalNpArtUrl = "";
             localNpThumb.setTag(null);
-            localNpThumb.setImageResource(R.drawable.ic_folder);
+            localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
             return;
         }
         if (artUrl.equals(lastLocalNpArtUrl)) return;
@@ -7647,7 +8961,7 @@ public class MainActivity extends Activity {
             return;
         }
         localNpThumb.setTag(artUrl);
-        localNpThumb.setImageResource(R.drawable.ic_folder);
+        localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
         localArtExecutor.execute(new Runnable() {
             @Override
             public void run() {
@@ -7661,6 +8975,8 @@ public class MainActivity extends Activity {
                             if (artUrl.equals(localNpThumb.getTag())) {
                                 localNpThumb.setImageBitmap(b);
                             }
+                        } else if (artUrl.equals(localNpThumb.getTag())) {
+                            localNpThumb.setImageDrawable(new NoArtPlaceholderDrawable(true));
                         }
                     }
                 });
@@ -7670,6 +8986,7 @@ public class MainActivity extends Activity {
 
     private void updateLocalPlayerUi(JSONObject player) {
         if (player == null) return;
+        boolean wasPlaying = isLocalPlaying;
         isLocalPlaying = player.optBoolean("playing", false);
         JSONObject track = player.optJSONObject("current_track");
         if (track != null) {
@@ -7677,13 +8994,20 @@ public class MainActivity extends Activity {
             String title = track.optString("title", "Local Track");
             String artist = track.optString("artist", "");
             String album = track.optString("album", "");
+            String shortQ = track.optString("short_quality", "");
             boolean hasArt = track.optBoolean("has_art", false);
             if (!path.equals(currentLocalNpPath)) {
                 currentLocalNpPath = path;
                 updateLocalSongTitleHighlights();
             }
             if (localNpTitle != null) localNpTitle.setText(title);
-            if (localNpArtist != null) localNpArtist.setText(artist);
+            if (localNpArtist != null) {
+                String disp = artist;
+                if (!shortQ.isEmpty()) {
+                    disp = disp.isEmpty() ? shortQ : (disp + "  •  " + shortQ);
+                }
+                localNpArtist.setText(disp);
+            }
             updateLocalNpArt(path, artist, album, hasArt);
         } else {
             if (!currentLocalNpPath.isEmpty()) {
@@ -7696,6 +9020,10 @@ public class MainActivity extends Activity {
         }
         if (btnLocalNpPlayPause != null) {
             btnLocalNpPlayPause.setText(isLocalPlaying ? "Pause" : "Play");
+        }
+        if (isLocalPlaying && !wasPlaying) {
+            handler.removeCallbacks(pollLocalPlayer);
+            handler.postDelayed(pollLocalPlayer, 2500);
         }
     }
 }

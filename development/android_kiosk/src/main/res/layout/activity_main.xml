@@ -207,8 +207,13 @@
                             <TextView android:id="@+id/np_album"
                                 android:layout_width="fill_parent" android:layout_height="wrap_content"
                                 android:text="" android:textColor="#8892b0" android:textSize="13sp"
-                                android:gravity="center" android:layout_marginBottom="6dp"
+                                android:gravity="center" android:layout_marginBottom="2dp"
                                 android:singleLine="true" android:ellipsize="end" />
+                            <TextView android:id="@+id/np_ad_label"
+                                android:layout_width="fill_parent" android:layout_height="wrap_content"
+                                android:text="Advertisement" android:textColor="#ffa726" android:textSize="12sp"
+                                android:textStyle="bold" android:gravity="center" android:layout_marginBottom="6dp"
+                                android:singleLine="true" android:ellipsize="end" android:visibility="gone" />
                                 
                             <!-- Progress Bar -->
                             <LinearLayout android:layout_width="fill_parent" android:layout_height="wrap_content"
@@ -567,81 +572,91 @@
                     <LinearLayout android:id="@+id/local_fp_actions_container"
                         android:layout_width="fill_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:weightSum="3"
+                        android:orientation="vertical"
                         android:layout_marginBottom="8dp">
-                        <Button android:id="@+id/btn_local_fp_vlc"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_weight="1"
-                            android:text="VLC Fingerprint"
-                            android:textColor="#00d4ff"
-                            android:background="@drawable/btn_dark"
-                            android:textSize="12sp"
-                            android:layout_marginRight="4dp" />
-                        <Button android:id="@+id/btn_local_fp_art"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_weight="1"
-                            android:text="Fetch Art"
-                            android:textColor="#ffa726"
-                            android:background="@drawable/btn_dark"
-                            android:textSize="12sp"
-                            android:layout_marginRight="4dp" />
-                        <Button android:id="@+id/btn_local_fp_write"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_weight="1"
-                            android:text="Save Tags"
+                        <Button android:id="@+id/btn_local_fp_verify_all"
+                            android:layout_width="fill_parent"
+                            android:layout_height="46dp"
+                            android:text="Verify Metadata &amp; Fetch Album Art (VLC + Covers + Save)"
                             android:textColor="#00ffaa"
+                            android:textStyle="bold"
                             android:background="@drawable/btn_dark"
-                            android:textSize="12sp" />
+                            android:textSize="13sp" />
                     </LinearLayout>
-                    <ProgressBar android:id="@+id/local_fp_progress_bar"
-                        style="?android:attr/progressBarStyleHorizontal"
-                        android:layout_width="fill_parent"
-                        android:layout_height="12dp"
-                        android:layout_marginBottom="4dp"
-                        android:visibility="gone"
-                        android:max="100" />
-                    <TextView android:id="@+id/local_fp_status"
+                    <LinearLayout android:id="@+id/local_fp_live_card"
                         android:layout_width="fill_parent"
                         android:layout_height="wrap_content"
-                        android:text=""
-                        android:textColor="#00d4ff"
-                        android:textSize="12sp"
-                        android:visibility="gone"
-                        android:layout_marginBottom="6dp" />
+                        android:orientation="vertical"
+                        android:background="#101829"
+                        android:padding="10dp"
+                        android:layout_marginBottom="8dp"
+                        android:visibility="gone">
+                        <TextView android:id="@+id/local_fp_phase"
+                            android:layout_width="fill_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Preparing verification..."
+                            android:textColor="#00d4ff"
+                            android:textSize="13sp"
+                            android:textStyle="bold"
+                            android:layout_marginBottom="4dp" />
+                        <ProgressBar android:id="@+id/local_fp_progress_bar"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="fill_parent"
+                            android:layout_height="14dp"
+                            android:layout_marginBottom="6dp"
+                            android:max="100" />
+                        <TextView android:id="@+id/local_fp_status"
+                            android:layout_width="fill_parent"
+                            android:layout_height="wrap_content"
+                            android:text=""
+                            android:textColor="#ffffff"
+                            android:textSize="12sp"
+                            android:layout_marginBottom="4dp" />
+                        <TextView android:id="@+id/local_fp_counters"
+                            android:layout_width="fill_parent"
+                            android:layout_height="wrap_content"
+                            android:text=""
+                            android:textColor="#8892b0"
+                            android:textSize="11sp" />
+                    </LinearLayout>
                     <LinearLayout android:id="@+id/local_fp_filter_container"
                         android:layout_width="fill_parent"
                         android:layout_height="wrap_content"
                         android:orientation="horizontal"
                         android:background="#111827"
                         android:layout_marginBottom="6dp">
-                        <Button android:id="@+id/btn_local_filter_all"
-                            android:layout_width="0dp"
-                            android:layout_height="36dp"
-                            android:layout_weight="1"
-                            android:text="All Review"
-                            android:textColor="#00d4ff"
-                            android:background="#1a1f36"
-                            android:textSize="12sp" />
-                        <Button android:id="@+id/btn_local_filter_worked"
-                            android:layout_width="0dp"
-                            android:layout_height="36dp"
-                            android:layout_weight="1"
-                            android:text="Worked (0)"
-                            android:textColor="#8892b0"
-                            android:background="#111827"
-                            android:textSize="12sp" />
                         <Button android:id="@+id/btn_local_filter_failed"
                             android:layout_width="0dp"
                             android:layout_height="36dp"
                             android:layout_weight="1"
-                            android:text="Didn't Work (0)"
+                            android:text="Needs Fix (0)"
+                            android:textColor="#ffa726"
+                            android:background="#3a2810"
+                            android:textSize="11sp" />
+                        <Button android:id="@+id/btn_local_filter_missing_art"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:text="No Art (0)"
                             android:textColor="#8892b0"
                             android:background="#111827"
-                            android:textSize="12sp" />
+                            android:textSize="11sp" />
+                        <Button android:id="@+id/btn_local_filter_worked"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:text="Complete (0)"
+                            android:textColor="#8892b0"
+                            android:background="#111827"
+                            android:textSize="11sp" />
+                        <Button android:id="@+id/btn_local_filter_all"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:text="All (0)"
+                            android:textColor="#8892b0"
+                            android:background="#111827"
+                            android:textSize="11sp" />
                     </LinearLayout>
                     <ScrollView
                         android:layout_width="fill_parent"
@@ -682,7 +697,7 @@
                             android:layout_width="0dp"
                             android:layout_height="40dp"
                             android:layout_weight="1"
-                            android:hint="Search songs, artists, albums..."
+                            android:hint="Search songs, artists, albums, quality..."
                             android:textColor="#ffffff"
                             android:textColorHint="#555e75"
                             android:background="#1a1f36"
@@ -690,6 +705,14 @@
                             android:paddingRight="10dp"
                             android:singleLine="true"
                             android:textSize="14sp" />
+                        <Button android:id="@+id/btn_local_search"
+                            android:layout_width="wrap_content"
+                            android:layout_height="40dp"
+                            android:text="Search"
+                            android:textColor="#ffffff"
+                            android:background="@drawable/btn_dark"
+                            android:paddingLeft="12dp" android:paddingRight="12dp"
+                            android:layout_marginLeft="4dp" />
                         <Button android:id="@+id/btn_local_search_clear"
                             android:layout_width="40dp"
                             android:layout_height="40dp"
@@ -853,9 +876,33 @@
                             android:text="Theme" android:textColor="#ffffff" android:textSize="18sp"/>
                         <Button android:id="@+id/btn_theme" android:layout_width="100dp" android:layout_height="wrap_content" android:text="Dark" android:background="@drawable/btn_dark" android:textColor="@color/btn_dark_text" />
                     </LinearLayout>
-                    
+
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-                        android:text="PC Usage" android:textColor="#ffffff" android:textSize="20sp" android:textStyle="bold" android:layout_marginTop="20dp" android:layout_marginBottom="10dp"/>
+                        android:text="Local Music Audio Quality" android:textColor="#ffffff" android:textSize="20sp" android:textStyle="bold" android:layout_marginTop="10dp" android:layout_marginBottom="10dp"/>
+
+                    <LinearLayout android:layout_width="fill_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginBottom="10dp" android:gravity="center_vertical">
+                        <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                            android:text="All Songs Multi-Quality Rule" android:textColor="#ffffff" android:textSize="16sp"/>
+                        <Button android:id="@+id/btn_local_quality_default" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:text="Always Ask" android:paddingLeft="14dp" android:paddingRight="14dp"
+                            android:background="@drawable/btn_dark" android:textColor="@color/btn_dark_text" />
+                    </LinearLayout>
+
+                    <LinearLayout android:layout_width="fill_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginBottom="16dp" android:gravity="center_vertical">
+                        <TextView android:id="@+id/local_quality_songs_summary" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                            android:text="Per-Song Saved Quality Rules: 0" android:textColor="#8892b0" android:textSize="14sp"/>
+                        <Button android:id="@+id/btn_local_quality_manage_songs" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:text="Manage Song Rules" android:paddingLeft="14dp" android:paddingRight="14dp"
+                            android:background="@drawable/btn_dark" android:textColor="@color/btn_dark_text" />
+                    </LinearLayout>
+                    
+                    <LinearLayout android:layout_width="fill_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="10dp" android:layout_marginBottom="10dp" android:gravity="center_vertical">
+                        <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                            android:text="PC Usage" android:textColor="#ffffff" android:textSize="20sp" android:textStyle="bold"/>
+                        <Button android:id="@+id/btn_refresh_stats" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:text="Refresh Stats" android:paddingLeft="12dp" android:paddingRight="12dp"
+                            android:background="@drawable/btn_dark" android:textColor="@color/btn_dark_text" />
+                    </LinearLayout>
                         
                     <TextView android:id="@+id/cpu_text" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="CPU: 0%" android:textColor="#8892b0" />
                     <ProgressBar android:id="@+id/cpu_bar" style="?android:attr/progressBarStyleHorizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginBottom="10dp" android:max="100"/>

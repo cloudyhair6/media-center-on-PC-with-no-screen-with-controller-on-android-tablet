@@ -1,0 +1,15 @@
+2026-12-18 17:55:22,438 - INFO - API Request: /api/spotify/now_playing
+2026-12-18 17:55:22,441 - INFO - API Request: /api/spotify/progress
+2026-12-18 17:55:22,441 - INFO - API Request: /api/spotify/seek?ms=45000&type=absolute
+2026-12-18 17:55:22,443 - INFO - API Request: /api/command/volume_up
+2026-12-19 15:17:29,510 - INFO - API Request: /api/spotify/search?q=daft&type=playlist&limit=10
+2026-12-19 15:17:54,463 - INFO - API Request: /api/spotify/search?q=daft&type=playlist&limit=10
+2026-12-19 15:17:54,466 - INFO - API Request: /api/spotify/collection/get?uri=spotify:album:2noRn2Aes5aoNVsU6iWThc&limit=50&offset=0
+2026-12-19 15:24:57,564 - INFO - API Request: /api/ping
+2026-12-19 15:24:57,565 - INFO - API Request: /api/spotify/seek?ms=45000&type=absolute&uplink_ms=22
+2026-12-19 15:25:58,785 - INFO - API Request: /api/ping
+2026-12-19 15:25:58,785 - INFO - API Request: /api/spotify/seek?ms=45000&type=absolute&uplink_ms=22
+2026-12-22 12:31:18,380 - INFO - API Request: /api/ping
+2026-12-22 12:31:18,381 - INFO - API Request: /api/spotify/seek?ms=45000&type=absolute&uplink_ms=22
+2026-12-22 12:34:21,673 - INFO - API Request: /api/ping
+2026-12-22 12:34:21,674 - INFO - API Request: /api/spotify/seek?ms=45000&type=absolute&uplink_ms=22

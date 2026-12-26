@@ -198,18 +198,13 @@ class MetadataExtractor:
         return ext in AUDIO_EXTENSIONS
 
     @classmethod
-    def find_folder_art(cls, file_path: str) -> Optional[str]:
-        """Check if folder contains common album cover images."""
+    def find_folder_art(cls, file_path: str, album: str = "") -> Optional[str]:
+        """Check if a dedicated album folder contains album cover images (never grabs shared dump-folder art)."""
         try:
-            folder = os.path.dirname(os.path.abspath(file_path))
-            for item in os.listdir(folder):
-                if item.lower() in COVER_FILENAMES:
-                    art_path = os.path.join(folder, item)
-                    if os.path.isfile(art_path):
-                        return art_path
+            from .artwork import AlbumArtManager
+            return AlbumArtManager.find_local_artwork(file_path, album=album)
         except Exception:
-            pass
-        return None
+            return None
 
     @classmethod
     def evaluate_completeness(cls, meta: AudioMetadata, require_artwork: bool = True) -> None:
@@ -274,7 +269,7 @@ class MetadataExtractor:
 
         # Check for album art in the directory if not embedded
         if not meta.has_album_art:
-            folder_art = cls.find_folder_art(abs_path)
+            folder_art = cls.find_folder_art(abs_path, album=meta.album)
             if folder_art:
                 meta.has_album_art = True
                 meta.album_art_path = folder_art
@@ -1214,114 +1209,214 @@ class VLCMetadataEnricher:
         except Exception:
             return None, None
 
-    @classmethod
-    def enrich(cls, meta: AudioMetadata) -> bool:
-        dll, inst = cls.get_vlc_instance()
-        if not dll or not inst:
-            meta.vlc_fingerprinted = False
-            meta.vlc_status = "LibVLC unavailable"
+    @staticmethod
+    def _parse_artist_title_from_filename(file_name: str) -> Tuple[Optional[str], Optional[str]]:
+        """Extract probable (artist, title) from filenames like '01 - Artist - Title [FLAC].mp3'."""
+        import re
+        stem = os.path.splitext(file_name or "")[0].strip()
+        if not stem:
+            return None, None
+        # Strip leading track numbers like '01 - ', '01. ', '1_ '
+        cleaned = re.sub(r"^\s*\d{1,3}\s*[-._)]\s*", "", stem)
+        # Strip trailing quality/format tags like [FLAC], (320kbps), [24bit-96kHz], (Official Audio)
+        cleaned = re.sub(
+            r"\s*[\[\(](?:\d+\s*kbps|flac|wav|mp3|aac|m4a|lossless|hi-res|hd|\d{2}\s*bit.*?|official\s*(?:audio|video|lyric.*?))[\]\)]\s*",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        for sep in (" - ", " – ", " — "):
+            if sep in cleaned:
+                parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
+                if len(parts) >= 2:
+                    return parts[0], parts[-1]
+        return None, cleaned if cleaned else None
+
+    @staticmethod
+    def _enrich_tags_online(meta: AudioMetadata) -> bool:
+        """Query iTunes Search API to fill missing Artist, Album, Year, Genre, or clean Title."""
+        import json
+        import re
+        import ssl
+        import urllib.request
+        from .artwork import is_unknown_value
+
+        need_artist = is_unknown_value(meta.artist)
+        need_album = is_unknown_value(meta.album)
+        stem = os.path.splitext(meta.file_name)[0].strip()
+        need_title = (not meta.title) or meta.title.strip().lower() in ("", "unknown", "untitled", stem.lower())
+        if not (need_artist or need_album or need_title):
             return False
 
-        enriched = False
+        fn_artist, fn_title = VLCMetadataEnricher._parse_artist_title_from_filename(meta.file_name)
+        q_artist = meta.artist if not is_unknown_value(meta.artist) else (fn_artist or "")
+        q_title = meta.title if (meta.title and meta.title.strip().lower() != stem.lower()) else (fn_title or meta.title or "")
+        query = f"{q_artist} {q_title}".strip()
+        if not query or len(query) < 2:
+            return False
+
+        changed = False
+        if need_artist and fn_artist:
+            meta.artist = fn_artist
+            changed = True
+            need_artist = False
+        if need_title and fn_title and fn_title != stem:
+            meta.title = fn_title
+            changed = True
+
         try:
-            path_bytes = os.path.abspath(meta.file_path).encode(sys.getfilesystemencoding())
-            media = dll.libvlc_media_new_path(inst, path_bytes)
-            if not media:
-                return False
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            url = f"https://itunes.apple.com/search?term={urllib.parse.quote(query)}&entity=song&limit=5"
+            req = urllib.request.Request(url, headers={"User-Agent": "AntigravityMusicPlayer/1.3"})
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                results = json.loads(resp.read().decode("utf-8")).get("results", [])
+            best = None
+            q_title_low = q_title.lower().strip()
+            q_art_low = q_artist.lower().strip()
+            for r in results:
+                r_track = (r.get("trackName") or "").strip()
+                r_art = (r.get("artistName") or "").strip()
+                if not r_track or not r_art:
+                    continue
+                if q_art_low and (q_art_low not in r_art.lower() and r_art.lower() not in q_art_low):
+                    continue
+                if q_title_low and (q_title_low in r_track.lower() or r_track.lower() in q_title_low):
+                    best = r
+                    break
+            if best:
+                if is_unknown_value(meta.artist) and best.get("artistName"):
+                    meta.artist = best["artistName"].strip()
+                    changed = True
+                if is_unknown_value(meta.album) and best.get("collectionName"):
+                    meta.album = best["collectionName"].strip()
+                    changed = True
+                if (not meta.title or meta.title.strip().lower() == stem.lower()) and best.get("trackName"):
+                    meta.title = best["trackName"].strip()
+                    changed = True
+                if (not meta.genre or meta.genre.lower().startswith("unknown")) and best.get("primaryGenreName"):
+                    meta.genre = best["primaryGenreName"].strip()
+                    changed = True
+                if not meta.year and best.get("releaseDate"):
+                    meta.year = str(best["releaseDate"])[:4]
+                    changed = True
+                if not meta.track_number and best.get("trackNumber"):
+                    meta.track_number = str(best["trackNumber"])
+                    changed = True
+        except Exception:
+            pass
+        return changed
 
-            dll.libvlc_media_parse(media)
+    @classmethod
+    def enrich(cls, meta: AudioMetadata) -> bool:
+        from .artwork import AlbumArtManager, is_polluted_art_path
 
-            def get_vlc_meta(meta_id: int) -> Optional[str]:
-                raw = dll.libvlc_media_get_meta(media, meta_id)
-                if raw:
-                    text = raw.decode("utf-8", errors="ignore").strip()
-                    return text if text else None
-                return None
+        # Clear any polluted artwork reference before checking
+        if meta.album_art_path and is_polluted_art_path(meta.album_art_path):
+            meta.album_art_path = None
+            meta.has_album_art = False
 
-            vlc_title = get_vlc_meta(0)
-            vlc_artist = get_vlc_meta(1)
-            vlc_genre = get_vlc_meta(2)
-            vlc_copyright = get_vlc_meta(3)
-            vlc_album = get_vlc_meta(4)
-            vlc_track = get_vlc_meta(5)
-            vlc_description = get_vlc_meta(6)
-            vlc_date = get_vlc_meta(8)
-            vlc_art = get_vlc_meta(15)  # ArtworkURL
-            vlc_publisher = get_vlc_meta(13)
-            vlc_encoded = get_vlc_meta(14)
-            vlc_album_artist = get_vlc_meta(23)
-            vlc_disc = get_vlc_meta(24)
-
-            stem = os.path.splitext(meta.file_name)[0]
-
-            # Enrich Title
-            if ("title" in meta.missing_fields or meta.title == stem) and vlc_title and vlc_title != stem:
-                meta.title = vlc_title
-                enriched = True
-
-            # Enrich Artist
-            if ("artist" in meta.missing_fields or meta.artist.lower().startswith("unknown")) and vlc_artist:
-                meta.artist = vlc_artist
-                enriched = True
-
-            # Enrich Album
-            if ("album" in meta.missing_fields or meta.album.lower().startswith("unknown")) and vlc_album:
-                meta.album = vlc_album
-                enriched = True
-
-            # Enrich Genre
-            if (not meta.genre or meta.genre.lower().startswith("unknown")) and vlc_genre:
-                meta.genre = vlc_genre
-                enriched = True
-
-            # Enrich Year
-            if not meta.year and vlc_date:
-                meta.year = vlc_date[:4]
-                enriched = True
-
-            # Enrich Track #
-            if not meta.track_number and vlc_track:
-                meta.track_number = vlc_track
-                enriched = True
-
-            # Enrich Disc #
-            if not meta.disc_number and vlc_disc:
-                meta.disc_number = vlc_disc
-                enriched = True
-
-            # Enrich Album Artist
-            if not meta.album_artist and vlc_album_artist:
-                meta.album_artist = vlc_album_artist
-                enriched = True
-
-            # Enrich Publisher, Copyright, EncodedBy
-            if not meta.publisher and vlc_publisher: meta.publisher = vlc_publisher; enriched = True
-            if not meta.copyright and vlc_copyright: meta.copyright = vlc_copyright; enriched = True
-            if not meta.encoded_by and vlc_encoded: meta.encoded_by = vlc_encoded; enriched = True
-            if not meta.comments and vlc_description: meta.comments = vlc_description; enriched = True
-
-            # Enrich Artwork via VLC ArtworkURL
-            if not meta.has_album_art and vlc_art:
-                meta.has_album_art = True
-                meta.album_art_path = vlc_art
-                enriched = True
-
-            dll.libvlc_media_release(media)
-
-            # Resolve album artwork & web URL link
+        enriched = False
+        dll, inst = cls.get_vlc_instance()
+        vlc_ran = False
+        if dll and inst:
             try:
-                from .artwork import AlbumArtManager
-                art_resolved = AlbumArtManager.resolve_artwork(meta, enable_online_download=True)
-                if art_resolved:
-                    enriched = True
-            except Exception:
-                pass
+                path_bytes = os.path.abspath(meta.file_path).encode(sys.getfilesystemencoding())
+                media = dll.libvlc_media_new_path(inst, path_bytes)
+                if media:
+                    dll.libvlc_media_parse(media)
+                    vlc_ran = True
 
-            meta.vlc_fingerprinted = True
-            meta.vlc_status = "VLC Enriched" if enriched else "VLC Parsed (No new tags)"
-            MetadataExtractor.evaluate_completeness(meta)
-        except Exception as e:
-            meta.vlc_fingerprinted = False
-            meta.vlc_status = f"VLC Error: {e}"
+                    def get_vlc_meta(meta_id: int) -> Optional[str]:
+                        raw = dll.libvlc_media_get_meta(media, meta_id)
+                        if raw:
+                            text = raw.decode("utf-8", errors="ignore").strip()
+                            return text if text else None
+                        return None
 
+                    vlc_title = get_vlc_meta(0)
+                    vlc_artist = get_vlc_meta(1)
+                    vlc_genre = get_vlc_meta(2)
+                    vlc_copyright = get_vlc_meta(3)
+                    vlc_album = get_vlc_meta(4)
+                    vlc_track = get_vlc_meta(5)
+                    vlc_description = get_vlc_meta(6)
+                    vlc_date = get_vlc_meta(8)
+                    vlc_art = get_vlc_meta(15)  # ArtworkURL
+                    vlc_publisher = get_vlc_meta(13)
+                    vlc_encoded = get_vlc_meta(14)
+                    vlc_album_artist = get_vlc_meta(23)
+                    vlc_disc = get_vlc_meta(24)
+
+                    stem = os.path.splitext(meta.file_name)[0]
+
+                    if ("title" in meta.missing_fields or meta.title == stem) and vlc_title and vlc_title != stem:
+                        meta.title = vlc_title
+                        enriched = True
+                    if ("artist" in meta.missing_fields or meta.artist.lower().startswith("unknown")) and vlc_artist and not vlc_artist.lower().startswith("unknown"):
+                        meta.artist = vlc_artist
+                        enriched = True
+                    if ("album" in meta.missing_fields or meta.album.lower().startswith("unknown")) and vlc_album and not vlc_album.lower().startswith("unknown"):
+                        meta.album = vlc_album
+                        enriched = True
+                    if (not meta.genre or meta.genre.lower().startswith("unknown")) and vlc_genre:
+                        meta.genre = vlc_genre
+                        enriched = True
+                    if not meta.year and vlc_date:
+                        meta.year = vlc_date[:4]
+                        enriched = True
+                    if not meta.track_number and vlc_track:
+                        meta.track_number = vlc_track
+                        enriched = True
+                    if not meta.disc_number and vlc_disc:
+                        meta.disc_number = vlc_disc
+                        enriched = True
+                    if not meta.album_artist and vlc_album_artist:
+                        meta.album_artist = vlc_album_artist
+                        enriched = True
+                    if not meta.publisher and vlc_publisher: meta.publisher = vlc_publisher; enriched = True
+                    if not meta.copyright and vlc_copyright: meta.copyright = vlc_copyright; enriched = True
+                    if not meta.encoded_by and vlc_encoded: meta.encoded_by = vlc_encoded; enriched = True
+                    if not meta.comments and vlc_description: meta.comments = vlc_description; enriched = True
+
+                    # Only accept VLC ArtworkURL if it resolves to a valid non-polluted file on disk
+                    if not meta.has_album_art and vlc_art:
+                        cand_art = vlc_art
+                        if cand_art.startswith("file:///"):
+                            cand_art = urllib.parse.unquote(cand_art[8:]).replace("/", os.sep)
+                        if not is_polluted_art_path(cand_art):
+                            meta.has_album_art = True
+                            meta.album_art_path = cand_art
+                            enriched = True
+
+                    dll.libvlc_media_release(media)
+            except Exception as e:
+                meta.vlc_status = f"VLC Error: {e}"
+
+        # Smart filename + online metadata lookup fallback when LibVLC had no tags or isn't installed
+        try:
+            if cls._enrich_tags_online(meta):
+                enriched = True
+        except Exception:
+            pass
+
+        # Resolve verified album artwork (dedicated folder, known VLC cache, or iTunes/Deezer/MusicBrainz CDN)
+        try:
+            art_resolved = AlbumArtManager.resolve_artwork(meta, enable_online_download=True)
+            if art_resolved:
+                enriched = True
+        except Exception:
+            pass
+
+        MetadataExtractor.evaluate_completeness(meta)
+        meta.vlc_fingerprinted = True
+        if len(meta.missing_fields) == 0:
+            meta.vlc_status = "Verified Complete"
+        elif enriched:
+            meta.vlc_status = "Partially Enriched"
+        elif not vlc_ran:
+            meta.vlc_status = "Checked (LibVLC not found)"
+        else:
+            meta.vlc_status = "Checked (Still missing data)"
         return enriched

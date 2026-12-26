@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.mediacentre.kiosk"
     android:versionCode="55"
-    android:versionName="v6.5">
+    android:versionName="v6.6">
 
     <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10" />
     <uses-permission android:name="android.permission.INTERNET" />

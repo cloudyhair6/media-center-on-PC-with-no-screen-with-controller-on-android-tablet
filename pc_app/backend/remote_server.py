@@ -829,67 +829,34 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                     else:
                         self._json_response(400, {"error": "Missing folder"})
                 elif action == "songs":
-                    songs = mgr.get_songs()
-                    q = parsed.get("q", [""])[0].strip().lower()
-                    artist = parsed.get("artist", [""])[0].strip().lower()
-                    album = parsed.get("album", [""])[0].strip().lower()
+                    q = parsed.get("q", [""])[0].strip()
+                    artist = parsed.get("artist", [""])[0].strip()
+                    album = parsed.get("album", [""])[0].strip()
                     exact = parsed.get("exact", ["0"])[0].lower() in ("1", "true")
-                    if q or artist or album:
-                        filtered = []
-                        for s in songs:
-                            s_title = (s.get("title") or s.get("file_name") or "").lower()
-                            s_artist = (s.get("contributing_artists") or s.get("artist") or "Unknown Artist").strip().lower()
-                            s_album = (s.get("album") or "Unknown Album").strip().lower()
-                            s_genre = (s.get("genre") or "").lower()
-                            if q and (q not in s_title and q not in s_artist and q not in s_album and q not in s_genre):
-                                continue
-                            if artist:
-                                if exact:
-                                    if artist != s_artist:
-                                        continue
-                                elif artist != s_artist and artist not in s_artist:
-                                    continue
-                            if album:
-                                if exact:
-                                    if album != s_album:
-                                        continue
-                                elif album != s_album and album not in s_album:
-                                    continue
-                            filtered.append(s)
-                        songs = filtered
-
-                    total_songs = len(songs)
                     limit_str = parsed.get("limit", ["50"])[0]
                     offset_str = parsed.get("offset", ["0"])[0]
                     try:
-                        limit = max(1, min(int(limit_str), 300))
+                        limit = max(1, min(int(limit_str), 50))
                     except Exception:
                         limit = 50
                     try:
                         offset = max(0, int(offset_str))
                     except Exception:
                         offset = 0
-
-                    paged = songs[offset:offset + limit]
-                    dir_art_cache = {}
-                    projected = []
-                    for s in paged:
-                        projected.append({
-                            "file_path": s.get("file_path", ""),
-                            "file_name": s.get("file_name", ""),
-                            "title": s.get("title") or s.get("file_name", "Untitled"),
-                            "artist": s.get("contributing_artists") or s.get("artist") or "Unknown Artist",
-                            "album": s.get("album") or "",
-                            "duration_formatted": s.get("duration_formatted") or "",
-                            "format": s.get("format") or "",
-                            "bitrate_kbps": s.get("bitrate_kbps") or "",
-                            "has_art": mgr._song_has_art(s, dir_art_cache),
-                        })
-                    self._json_response(200, {"songs": projected, "total": total_songs, "limit": limit, "offset": offset})
+                    res = mgr.get_grouped_songs(
+                        q=q,
+                        artist=artist,
+                        album=album,
+                        exact=exact,
+                        offset=offset,
+                        limit=limit,
+                    )
+                    self._json_response(200, res)
                 elif action == "art":
                     fp = parsed.get("path", [""])[0]
                     artist = parsed.get("artist", [""])[0]
                     album = parsed.get("album", [""])[0]
+                    is_col = parsed.get("collection", ["0"])[0].lower() in ("1", "true")
                     size_str = parsed.get("size", ["200"])[0]
                     try:
                         target_size = max(48, min(int(size_str), 640))
@@ -900,6 +867,7 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                         artist=artist,
                         album=album,
                         target_size=target_size,
+                        allow_collection_fallback=is_col,
                     )
                     if art_res:
                         mime, img_bytes = art_res
@@ -914,14 +882,58 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                 elif action == "player_status":
                     self._json_response(200, mgr.get_player_status())
                 elif action == "artists":
-                    self._json_response(200, {"artists": mgr.get_artists()})
+                    q = parsed.get("q", [""])[0].strip()
+                    try:
+                        limit = max(1, min(int(parsed.get("limit", ["50"])[0]), 50))
+                    except Exception:
+                        limit = 50
+                    try:
+                        offset = max(0, int(parsed.get("offset", ["0"])[0]))
+                    except Exception:
+                        offset = 0
+                    self._json_response(200, mgr.get_artists(q=q, offset=offset, limit=limit))
                 elif action == "albums":
-                    self._json_response(200, {"albums": mgr.get_albums()})
+                    q = parsed.get("q", [""])[0].strip()
+                    try:
+                        limit = max(1, min(int(parsed.get("limit", ["50"])[0]), 50))
+                    except Exception:
+                        limit = 50
+                    try:
+                        offset = max(0, int(parsed.get("offset", ["0"])[0]))
+                    except Exception:
+                        offset = 0
+                    self._json_response(200, mgr.get_albums(q=q, offset=offset, limit=limit))
                 elif action in ("incomplete", "review"):
-                    self._json_response(200, mgr.get_fingerprint_review())
+                    f_mode = parsed.get("filter", ["failed"])[0]
+                    try:
+                        limit = max(1, min(int(parsed.get("limit", ["50"])[0]), 50))
+                    except Exception:
+                        limit = 50
+                    try:
+                        offset = max(0, int(parsed.get("offset", ["0"])[0]))
+                    except Exception:
+                        offset = 0
+                    self._json_response(200, mgr.get_fingerprint_review(filter_mode=f_mode, offset=offset, limit=limit))
                 elif action == "unindexed":
+                    q = parsed.get("q", [""])[0].strip().lower()
+                    try:
+                        limit = max(1, min(int(parsed.get("limit", ["50"])[0]), 50))
+                    except Exception:
+                        limit = 50
+                    try:
+                        offset = max(0, int(parsed.get("offset", ["0"])[0]))
+                    except Exception:
+                        offset = 0
                     un = mgr.get_unindexed_files()
-                    self._json_response(200, {"unindexed": un[:150], "total": len(un)})
+                    if q:
+                        un = [
+                            u for u in un
+                            if q in (u.get("file_name") or "").lower()
+                            or q in (u.get("file_path") or "").lower()
+                            or q in (u.get("reason") or "").lower()
+                        ]
+                    total_un = len(un)
+                    self._json_response(200, {"unindexed": un[offset:offset + limit], "total": total_un, "offset": offset, "limit": limit})
                 elif action == "scan":
                     folders = parsed.get("folders", [])
                     if not folders:
@@ -931,8 +943,8 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                     force = parsed.get("force", ["false"])[0].lower() in ("true", "1")
                     started = mgr.start_scan_async(folders=folders or None, force_full=force)
                     self._json_response(200, {"started": started, "is_scanning": mgr._is_scanning})
-                elif action == "fingerprint":
-                    started = mgr.start_fingerprint_async()
+                elif action in ("verify_all", "fingerprint"):
+                    started = mgr.start_verify_and_art_async()
                     self._json_response(200, {"started": started, "is_fingerprinting": mgr._is_fingerprinting})
                 elif action == "fetch_art":
                     started = mgr.start_fetch_art_async()
@@ -950,7 +962,8 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                 elif action == "play_collection":
                     artist = parsed.get("artist", [""])[0]
                     album = parsed.get("album", [""])[0]
-                    ok = mgr.play_collection(artist=artist, album=album)
+                    q_pref = parsed.get("quality", ["highest"])[0]
+                    ok = mgr.play_collection(artist=artist, album=album, quality_pref=q_pref)
                     self._json_response(200, {"ok": ok, "player_status": mgr.get_player_status()})
                 elif action == "next":
                     ok = mgr.play_next_in_queue()
@@ -1050,14 +1063,36 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                 self.send_error(500, str(e))
             return
 
-        # API: Proxy artwork for Android 2.3
+        # API: Windows Media Playback (SMTC) live thumbnail bytes fallback
+        if path == "/api/spotify/smtc_art":
+            try:
+                from backend.spotify_control import SpotifyControl
+                art_res = SpotifyControl.get_smtc_artwork_bytes(allow_any_session=True)
+                if art_res:
+                    mime, img_bytes = art_res
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                else:
+                    self.send_error(404, "No Windows SMTC artwork available")
+            except Exception as e:
+                self.send_error(500, str(e))
+            return
+
+        # API: Proxy artwork for Android 2.3 (with automatic Windows Media Playback SMTC fallback)
         if path.startswith("/api/proxy_art"):
             try:
                 from urllib.parse import urlparse, parse_qs
                 from backend.spotify_control import SpotifyControl
                 import json as json_mod
-                uri = parse_qs(urlparse(self.path).query).get("uri", [""])[0]
-                if uri:
+                qs = parse_qs(urlparse(self.path).query)
+                uri = (qs.get("uri", [""])[0] or "").strip()
+                is_current = qs.get("current", ["0"])[0].lower() in ("1", "true")
+
+                if uri and not uri.startswith("spotify:ad:"):
                     lookup_uri = uri
                     if lookup_uri in ("spotify:collection:tracks", "spotify:collection", "liked") or lookup_uri.endswith(":collection"):
                         liked_pl = SpotifyControl.get_liked_playlist_uri()
@@ -1079,7 +1114,6 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                                 if img_url:
                                     if "i.scdn.co" in img_url or "spotifycdn.com" in img_url:
                                         img_url = img_url.replace("https://", "http://")
-                                        # 1e02 is 300x300 (Search size), b273 is 640x640 (High Quality), 4851 is 64x64 (Low Quality)
                                         low_res = img_url.replace("b273", "4851").replace("1e02", "4851")
                                         high_res = img_url.replace("4851", "b273").replace("1e02", "b273")
                                     else:
@@ -1087,17 +1121,33 @@ class _RemoteHandler(BaseHTTPRequestHandler):
                                         high_res = img_url
                                     self._json_response(200, {"thumbnail_url": low_res, "high_res_url": high_res})
                                     return
-                                else:
-                                    # Lookup succeeded, but Spotify provided no image URL for this item (e.g. custom playlist with no cover)
-                                    self._json_response(200, {"thumbnail_url": "", "high_res_url": "", "no_url": True})
-                                    return
                         except Exception:
                             pass
-                    
-                    # Fallback if lookup fails or returns no image
-                    self._json_response(200, {"thumbnail_url": "", "high_res_url": "", "no_url": True})
-                else:
-                    self._json_response(400, {"error": "Missing URI"})
+
+                    # Secondary Spotify oEmbed fallback before SMTC
+                    oembed_img = SpotifyControl.get_artwork(lookup_uri)
+                    if oembed_img:
+                        self._json_response(200, {"thumbnail_url": oembed_img, "high_res_url": oembed_img})
+                        return
+
+                # Fallback to Windows Media Playback (SMTC) thumbnail when Spotify art is unavailable
+                matches_active = (
+                    is_current
+                    or not uri
+                    or uri.startswith("spotify:ad:")
+                    or uri == SpotifyControl._last_uri
+                    or uri == SpotifyControl._last_metadata.get("uri", "")
+                )
+                if matches_active:
+                    smtc_art = SpotifyControl.get_smtc_artwork_bytes(allow_any_session=True)
+                    if smtc_art:
+                        host_hdr = self.headers.get("Host") or f"{get_local_ip()}:8080"
+                        sig = SpotifyControl.get_smtc_artwork_signature()
+                        smtc_url = f"http://{host_hdr}/api/spotify/smtc_art?sig={sig}"
+                        self._json_response(200, {"thumbnail_url": smtc_url, "high_res_url": smtc_url, "source": "smtc"})
+                        return
+
+                self._json_response(200, {"thumbnail_url": "", "high_res_url": "", "no_url": True})
             except Exception as e:
                 self._json_response(500, {"error": str(e)})
             return

@@ -69,6 +69,10 @@ class SpotifyControl:
     _smtc_pll_pos_ms = 0
     _smtc_pll_mono = 0.0
     _smtc_pll_raw_tl = None
+    _smtc_thumb_cache_sig = None
+    _smtc_thumb_cache_bytes: bytes | None = None
+    _smtc_thumb_cache_mime = "image/jpeg"
+    _smtc_thumb_cache_ts = 0.0
 
     @staticmethod
     def _reset_smtc_pll() -> None:
@@ -1015,6 +1019,171 @@ class SpotifyControl:
         return ": saved" in output
 
     @staticmethod
+    def _convert_image_bytes_for_legacy_android(raw_bytes: bytes, max_dim: int = 500) -> tuple[str, bytes] | None:
+        if not raw_bytes or len(raw_bytes) < 64:
+            return None
+        mime = "image/jpeg"
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif raw_bytes.startswith(b"GIF8"):
+            mime = "image/gif"
+        elif raw_bytes.startswith(b"BM"):
+            mime = "image/bmp"
+        try:
+            from PySide6.QtGui import QImage
+            from PySide6.QtCore import Qt, QByteArray, QBuffer, QIODevice
+            qimg = QImage.fromData(raw_bytes)
+            if not qimg.isNull():
+                if max_dim > 0 and (qimg.width() > max_dim or qimg.height() > max_dim):
+                    qimg = qimg.scaled(
+                        max_dim,
+                        max_dim,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                ba = QByteArray()
+                buf = QBuffer(ba)
+                buf.open(QIODevice.WriteOnly)
+                qimg.save(buf, "JPG", 88)
+                converted = bytes(ba)
+                if len(converted) > 64:
+                    return "image/jpeg", converted
+        except Exception:
+            pass
+        return mime, raw_bytes
+
+    @staticmethod
+    def get_smtc_artwork_bytes(allow_any_session: bool = False) -> tuple[str, bytes] | None:
+        """Extract cover art thumbnail directly from Windows Media Playback (SMTC) when Spotify art is unavailable."""
+        now_ts = time.time()
+        # Return very recent cache within 1.5s to avoid hammering WinRT streams on dual thumb+highres loads
+        if (
+            SpotifyControl._smtc_thumb_cache_bytes
+            and (now_ts - SpotifyControl._smtc_thumb_cache_ts) < 1.5
+        ):
+            return SpotifyControl._smtc_thumb_cache_mime, SpotifyControl._smtc_thumb_cache_bytes
+
+        raw_bytes: bytes | None = None
+        media_sig = None
+
+        # 1. Fast in-process WinRT stream read
+        try:
+            import asyncio
+            import winrt.windows.media.control as wmc
+            import winrt.windows.storage.streams as wss
+
+            async def _read_thumb():
+                manager = await wmc.GlobalSystemMediaTransportControlsSessionManager.request_async()
+                if not manager:
+                    return None, None
+                session = None
+                curr = manager.get_current_session()
+                if curr and (allow_any_session or "spotify" in (curr.source_app_user_model_id or "").lower()):
+                    session = curr
+                else:
+                    for s in manager.get_sessions():
+                        if "spotify" in (s.source_app_user_model_id or "").lower():
+                            session = s
+                            break
+                    if not session and allow_any_session:
+                        session = curr
+                if not session:
+                    return None, None
+                props = await session.try_get_media_properties_async()
+                if not props:
+                    return None, None
+                sig = f"{props.title or ''}|{props.artist or ''}|{props.album_title or ''}"
+                if (
+                    sig == SpotifyControl._smtc_thumb_cache_sig
+                    and SpotifyControl._smtc_thumb_cache_bytes
+                    and (now_ts - SpotifyControl._smtc_thumb_cache_ts) < 20.0
+                ):
+                    return sig, SpotifyControl._smtc_thumb_cache_bytes
+                thumb_ref = props.thumbnail
+                if not thumb_ref:
+                    return sig, None
+                stream = await thumb_ref.open_read_async()
+                if not stream:
+                    return sig, None
+                size = int(stream.size)
+                if size <= 64 or size > 15 * 1024 * 1024:
+                    return sig, None
+                reader = wss.DataReader(stream)
+                await reader.load_async(size)
+                buf = bytearray(size)
+                reader.read_bytes(buf)
+                return sig, bytes(buf)
+
+            media_sig, raw_bytes = asyncio.run(_read_thumb())
+            if (
+                media_sig
+                and media_sig == SpotifyControl._smtc_thumb_cache_sig
+                and raw_bytes is SpotifyControl._smtc_thumb_cache_bytes
+                and raw_bytes is not None
+            ):
+                SpotifyControl._smtc_thumb_cache_ts = now_ts
+                return SpotifyControl._smtc_thumb_cache_mime, raw_bytes
+        except Exception:
+            raw_bytes = None
+
+        # 2. PowerShell WinRT fallback if winrt-Windows.Storage.Streams is not installed yet
+        if raw_bytes is None:
+            try:
+                ps_script = (
+                    "$ErrorActionPreference='Stop';"
+                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+                    "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0];"
+                    "Function Await($WinRtTask, $ResultType) { $asTask = $asTaskGeneric.MakeGenericMethod($ResultType); $netTask = $asTask.Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result };"
+                    "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null;"
+                    "[Windows.Storage.Streams.IRandomAccessStreamWithContentType,Windows.Storage.Streams,ContentType=WindowsRuntime] | Out-Null;"
+                    "$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]);"
+                    "$sess = $mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -match 'Spotify' } | Select-Object -First 1;"
+                    "if (-not $sess) { $sess = $mgr.GetCurrentSession() };"
+                    "if ($sess) {"
+                    "  $props = Await ($sess.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]);"
+                    "  if ($props -and $props.Thumbnail) {"
+                    "    $str = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType]);"
+                    "    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($str);"
+                    "    $ms = New-Object System.IO.MemoryStream;"
+                    "    $netStream.CopyTo($ms);"
+                    "    [Convert]::ToBase64String($ms.ToArray())"
+                    "  }"
+                    "}"
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                b64 = (proc.stdout or "").strip()
+                if b64:
+                    decoded = base64.b64decode(b64)
+                    if len(decoded) > 64:
+                        raw_bytes = decoded
+            except Exception:
+                raw_bytes = None
+
+        if not raw_bytes:
+            return None
+
+        converted = SpotifyControl._convert_image_bytes_for_legacy_android(raw_bytes, max_dim=500)
+        if not converted:
+            return None
+        mime, final_bytes = converted
+        SpotifyControl._smtc_thumb_cache_sig = media_sig or f"ps_{int(now_ts)}"
+        SpotifyControl._smtc_thumb_cache_mime = mime
+        SpotifyControl._smtc_thumb_cache_bytes = final_bytes
+        SpotifyControl._smtc_thumb_cache_ts = now_ts
+        return mime, final_bytes
+
+    @staticmethod
+    def get_smtc_artwork_signature() -> str:
+        raw = f"{SpotifyControl._last_title}|{SpotifyControl._last_artist}|{SpotifyControl._last_album}|{SpotifyControl._last_metadata.get('is_ad', False)}"
+        return str(abs(hash(raw)))
+
+    @staticmethod
     def _fetch_smtc_info(ignore_active_seek: bool = False) -> dict | None:
         """Fetch media properties, playback state, timeline and controls in a single async SMTC call."""
         try:
@@ -1301,35 +1470,82 @@ class SpotifyControl:
 
                 uri = ""
                 context_desc = ""
-                is_ad = title.lower() == "advertisement" or artist.lower() == "advertisement"
+                smtc_raw_title = title
+                smtc_raw_artist = artist
+                smtc_raw_album = album
+                is_ad = (
+                    smtc_raw_title.lower() == "advertisement"
+                    or smtc_raw_artist.lower() == "advertisement"
+                    or smtc_raw_album.lower() == "advertisement"
+                )
+                cli_raw_desc = ""
+                cli_title = ""
+                cli_artist = ""
+                cli_album = ""
 
                 if cli_output:
                     try:
                         cli_json = json.loads(cli_output)
                         cp = cli_json.get("currently_playing", {})
-                        cli_title = ""
-                        cli_artist = ""
                         if not cp and "track" in cli_json:
                             # Alternate CLI format
                             track = cli_json.get("track", {})
                             uri = track.get("uri", "")
                             cli_title = track.get("name", "").strip()
+                            cli_raw_desc = cli_title
                             artists_list = track.get("artists", [])
-                            cli_artist = artists_list[0].get("name", "").strip() if artists_list else ""
+                            if isinstance(artists_list, list) and artists_list:
+                                first_a = artists_list[0]
+                                cli_artist = (first_a.get("name", "") if isinstance(first_a, dict) else str(first_a)).strip()
+                            alb_obj = track.get("album", {})
+                            cli_album = (alb_obj.get("name", "") if isinstance(alb_obj, dict) else str(alb_obj or "")).strip()
                         else:
                             uri = cp.get("uri", "")
-                            desc = cp.get("description", "")
+                            desc = (cp.get("description") or cp.get("name") or "").strip()
+                            cli_raw_desc = desc
+                            cli_album = (cp.get("album") or "").strip() if isinstance(cp.get("album"), str) else ""
                             for dash in [" — ", " – ", " - ", " ÔÇö "]:
                                 if dash in desc:
                                     parts = desc.split(dash, 1)
                                     cli_title = parts[0].strip()
                                     cli_artist = parts[1].strip()
                                     break
-                        is_ad = is_ad or uri.startswith("spotify:ad:") or cli_title.lower() == "advertisement"
+                            if not cli_title and desc:
+                                cli_title = desc
+                        cp_type = (cp.get("type") or cp.get("item_type") or "").strip().lower() if isinstance(cp, dict) else ""
+                        is_ad = (
+                            is_ad
+                            or uri.startswith("spotify:ad:")
+                            or cp_type == "ad"
+                            or cli_title.lower() == "advertisement"
+                            or cli_raw_desc.lower() == "advertisement"
+                        )
                         if is_ad:
-                            title = "Advertisement"
-                            artist = "Advertisement"
-                            album = ""
+                            def _non_ad(val: str) -> str:
+                                v = (val or "").strip()
+                                return "" if v.lower() in ("", "advertisement", "spotify") else v
+
+                            def _non_ad_keep_spotify(val: str) -> str:
+                                v = (val or "").strip()
+                                return "" if v.lower() in ("", "advertisement") else v
+
+                            # Artist: prefer Windows Media Playback (SMTC), fallback to CLI artist
+                            ad_artist = _non_ad_keep_spotify(smtc_raw_artist) or _non_ad_keep_spotify(cli_artist)
+                            # Description in Title: prefer CLI description (or parsed title if artist matched), fallback to Windows SMTC title
+                            ad_desc = ""
+                            if _non_ad_keep_spotify(cli_title) and ad_artist and cli_artist and cli_artist.lower() == ad_artist.lower():
+                                ad_desc = _non_ad_keep_spotify(cli_title)
+                            elif _non_ad_keep_spotify(cli_raw_desc):
+                                ad_desc = _non_ad_keep_spotify(cli_raw_desc)
+                            if not ad_desc:
+                                ad_desc = _non_ad_keep_spotify(smtc_raw_title) or "Advertisement"
+
+                            # Album: preserve real ad album if either Windows SMTC or CLI provides one
+                            ad_album = _non_ad(smtc_raw_album) or _non_ad(cli_album)
+
+                            title = ad_desc
+                            artist = ad_artist
+                            album = ad_album
                         elif cli_title and (not title or force_fetch or (uri and uri != SpotifyControl._last_uri) or cli_title != title):
                             # Prefer live CLI track title/artist when SMTC is still lagging on the previous track
                             title = cli_title
@@ -1363,17 +1579,28 @@ class SpotifyControl:
                     except Exception:
                         pass
 
+                # If SMTC detected an ad when CLI output was empty, still extract non-ad SMTC title/artist/album
+                if is_ad and not cli_output:
+                    t_clean = "" if smtc_raw_title.strip().lower() in ("", "advertisement") else smtc_raw_title.strip()
+                    a_clean = "" if smtc_raw_artist.strip().lower() in ("", "advertisement") else smtc_raw_artist.strip()
+                    alb_clean = "" if smtc_raw_album.strip().lower() in ("", "advertisement", "spotify") else smtc_raw_album.strip()
+                    title = t_clean or "Advertisement"
+                    artist = a_clean
+                    album = alb_clean
+
                 uri_changed = bool(uri and uri != SpotifyControl._last_uri)
                 if title != SpotifyControl._last_title or artist != SpotifyControl._last_artist or uri_changed or is_ad:
                     if not uri:
                         SpotifyControl._last_uri = ""
                     SpotifyControl._last_artwork_url = ""
                     # Clear stale SMTC album when URI changed so lookup's album takes precedence
-                    SpotifyControl._last_album = "" if (uri_changed or is_ad) else album
+                    SpotifyControl._last_album = album if is_ad else ("" if uri_changed else album)
 
                 SpotifyControl._last_title = title
                 SpotifyControl._last_artist = artist
-                if album and not is_ad and not uri_changed:
+                if is_ad:
+                    SpotifyControl._last_album = album
+                elif album and not uri_changed:
                     SpotifyControl._last_album = album
 
                 # Artwork & Album resolution via CLI lookup when URI changes
@@ -1427,11 +1654,11 @@ class SpotifyControl:
 
                 SpotifyControl._last_metadata = {
                     "playing": is_playing,
-                    "title": "Advertisement" if is_ad else (title if title else "Spotify"),
-                    "artist": "Advertisement" if is_ad else artist,
-                    "album": "" if is_ad else (SpotifyControl._last_album if SpotifyControl._last_album else album),
-                    "context": SpotifyControl._last_context_desc,
-                    "context_uri": SpotifyControl._last_context_uri,
+                    "title": (title or "Advertisement") if is_ad else (title if title else "Spotify"),
+                    "artist": artist,
+                    "album": album if is_ad else (SpotifyControl._last_album if SpotifyControl._last_album else album),
+                    "context": "" if is_ad else SpotifyControl._last_context_desc,
+                    "context_uri": "" if is_ad else SpotifyControl._last_context_uri,
                     "uri": uri if uri else SpotifyControl._last_uri,
                     "artwork": SpotifyControl._last_artwork_url,
                     "position_s": pos_s,
@@ -1643,12 +1870,51 @@ class SpotifyControl:
 
     @staticmethod
     def get_queue() -> dict:
-        """Get the current playback queue."""
+        """Get the current playback queue with normalized artist, album, and image fields."""
         output = SpotifyControl._run_cli(["queue", "list", "--format", "json"])
         if not output:
             return {}
         try:
-            return json.loads(output)
+            data = json.loads(output)
+            if not isinstance(data, dict):
+                return {}
+            for list_key in ("next_tracks", "queue", "items"):
+                raw_list = data.get(list_key)
+                if isinstance(raw_list, list):
+                    norm_list = []
+                    for it in raw_list:
+                        if not isinstance(it, dict):
+                            continue
+                        item = dict(it)
+                        if not item.get("name") and item.get("title"):
+                            item["name"] = item["title"]
+                        artist_str = (item.get("artist") or "").strip() if isinstance(item.get("artist"), str) else ""
+                        if not artist_str:
+                            raw_artists = item.get("artists", [])
+                            if isinstance(raw_artists, list):
+                                parts = []
+                                for a in raw_artists:
+                                    an = (a.get("name") if isinstance(a, dict) else str(a or "")).strip()
+                                    if an:
+                                        parts.append(an)
+                                artist_str = ", ".join(parts)
+                            elif isinstance(raw_artists, str):
+                                artist_str = raw_artists.strip()
+                        item["artist"] = artist_str
+
+                        raw_album = item.get("album", "")
+                        if isinstance(raw_album, dict):
+                            album_str = (raw_album.get("name") or "").strip()
+                        else:
+                            album_str = str(raw_album or "").strip()
+                        item["album"] = album_str
+
+                        raw_img = (item.get("image") or item.get("image_url") or "").strip()
+                        if raw_img:
+                            item["image"] = SpotifyControl._normalize_image_url(raw_img, low_res=True)
+                        norm_list.append(item)
+                    data[list_key] = norm_list
+            return data
         except Exception:
             return {}
 
